@@ -1,0 +1,448 @@
+# Microsoft 365 / Entra ID / Intune — Identity, Conditional Access & Endpoint Lab
+
+A hands-on lab tenant built from scratch to practise enterprise **identity and access
+management** and **endpoint management**: Entra ID identity administration,
+attribute-driven dynamic groups, group-based licensing, least-privilege admin with a
+break-glass account, a governed **Conditional Access** deployment taken through the full
+report-only → enforce lifecycle, **Intune** device enrolment with the real-world
+troubleshooting that came with it, and a **Microsoft Sentinel** detection rule that
+alerts when the break-glass account is used.
+
+> **Scope / honesty note:** This is a personal lab in a Microsoft trial tenant for a
+> fictional company ("Westbridge Consulting"). It is **not** a production environment.
+> IP addresses, tenant/device identifiers and recovery keys are redacted in the
+> screenshots. The point is to show the reasoning and the workflow — including the
+> mistakes and how I diagnosed them — not to claim production experience.
+
+---
+
+## What this demonstrates
+
+- Entra ID identity administration (users, attributes, admin roles)
+- Attribute-driven **dynamic groups** (self-maintaining membership)
+- **Group-based licensing** (entitlement that self-maintains off the same attribute)
+- **Least-privilege** and a correctly built **break-glass** emergency-access account
+- **Conditional Access**: a written policy standard, and the report-only → monitor →
+  enforce rollout used in real tenants
+- **Intune device enrolment** (Entra join + auto-MDM), BitLocker recovery via Entra
+  key escrow, and end-to-end **enrolment troubleshooting** (event logs → root cause → fix)
+- Reading **sign-in**, **audit** and **device-management** logs to verify what actually
+  happened
+- **Microsoft Sentinel (SIEM)** — shipping sign-in logs to a Log Analytics workspace,
+  authoring a KQL detection rule, and raising an alert/incident on any break-glass account use
+
+---
+
+## Environment
+
+| Component | Detail |
+|---|---|
+| Tenant | Westbridge Consulting (M365 trial) |
+| Licensing | Microsoft Entra ID **P2** + Microsoft Intune **Plan 1** (trials), assigned via groups |
+| Test endpoint | Windows 11 VM (VirtualBox) on a Linux host — Entra-joined + Intune-enrolled (`DESKTOP-C1AJMGF`) |
+| Admin model | `John Smith` (daily Global Admin) + `svc-ea01` (break-glass GA) |
+| SIEM | Microsoft Sentinel on a Log Analytics workspace (`law-westbridge-lab`, UK South) |
+
+---
+
+## 1. Identity — users & departments
+
+A small but realistic org. Every user exists to exercise a feature, not for decoration.
+
+| User | Department | Purpose |
+|---|---|---|
+| John Smith | IT | Global Admin (daily admin) |
+| Mark Reed | IT | Standard user — future RBAC / least-privilege target |
+| Sarah Bennett | HR | Sensitive-data department |
+| David Clarke | Finance | Strictest Conditional Access target |
+| Emma Wilson | Sales | Mobile / compliance scenarios |
+| Tom Harris | Sales | Second Sales user — proves group targeting hits many |
+| **svc-ea01** | — | Break-glass emergency-access Global Admin |
+
+The key field is the **Department** attribute — it drives dynamic group membership.
+
+![All users](screenshots/01a-identity-all-users.png)
+![Department attribute on a user](screenshots/01b-identity-user-department.png)
+
+**Concept — three independent dials:** department membership (no power), Entra admin
+role (manage the tenant), and local-device admin (manage one machine) are completely
+separate. A plain member can hold Global Admin; being in a department grants no power.
+
+---
+
+## 2. Dynamic groups
+
+One Security group per department, membership type **Dynamic User**, driven by the
+Department attribute.
+
+- Naming: `SG-<Dept>` → `SG-IT`, `SG-HR`, `SG-Finance`, `SG-Sales`
+- Rule example: `user.department -eq "Finance"`
+
+**Why dynamic:** a new hire with `department = Finance` auto-joins `SG-Finance` and
+inherits its licences and policies with no admin action. A leaver's attribute change
+auto-removes them, killing orphaned access. Dynamic groups are also **self-verifying** —
+a missing member means the user's attribute is wrong, not that someone forgot to add them.
+
+**Security control:** a dynamic group **cannot** be role-assignable. Microsoft blocks
+attribute-driven rules from auto-granting admin roles.
+
+![Groups using dynamic membership](screenshots/02a-dynamic-groups-list.png)
+![Dynamic membership rule](screenshots/02b-dynamic-membership-rule.png)
+![SG-IT auto-populated members](screenshots/02c-dynamic-sg-it-members.png)
+
+---
+
+## 3. Least-privilege & break-glass
+
+Admin power is assigned directly to accounts, never via a dynamic group.
+
+**Break-glass (`svc-ea01`), built to standard:**
+- Cloud-only, **Global Administrator**, **no licence** (admin role ≠ licence)
+- Kept on `.onmicrosoft.com` on purpose (survives a custom-domain/DNS failure)
+- Non-obvious `svc-` username so it isn't an obvious target
+- **Excluded from every custom Conditional Access policy** (so a broken policy can't lock
+  the tenant out)
+- Long password stored **offline** (not in a browser or synced manager)
+
+> **Break-glass and MFA — updated model (important).** The old assumption that a
+> break-glass account signs in with *no* MFA is now wrong. Microsoft's **mandatory
+> admin-portal MFA** applies to **all** admin accounts, break-glass included, and the
+> "skip for now" grace has expired. So the correct current model is: break-glass is
+> excluded from the **custom** CA policies, but is still subject to Microsoft's mandatory
+> admin MFA — which means it **carries a registered strong method**. The tile below
+> confirms `svc-ea01` is MFA-capable with a registered method, while still holding **0
+> licences** and **0 group memberships**.
+>
+> *Lab compromise:* its MFA method currently lives on the same phone as the daily admin.
+> **Roadmap:** give break-glass a dedicated **FIDO2 security key** for true independence.
+
+> Name obscurity is a minor hardening measure, not the real control. The real controls
+> are CA exclusion, a strong securely-stored credential, and **alerting on any use**
+> (built in Section 8) — a break-glass sign-in should never happen, so every one is an
+> investigation trigger.
+
+![Break-glass holds Global Administrator](screenshots/03-breakglass-global-admin.png)
+![svc-ea01 — MFA-capable, no licence, no groups](screenshots/21-svc-ea01-mfa-status.png)
+
+---
+
+## 4. Conditional Access
+
+Policies follow a written standard: numbered `CA<nnn>`, one responsibility each,
+break-glass excluded, and deployed **report-only first**, then enforced.
+
+| Code | Policy | Applies to | Control |
+|---|---|---|---|
+| CA001 | Block legacy authentication | All users | Block |
+| CA002 | Require MFA | All users (excl. break-glass) | Require MFA |
+| CA201 | Finance — session controls | SG-Finance | Sign-in frequency (4h) |
+
+**Why block legacy auth first:** legacy protocols (IMAP/POP/SMTP, old Office) can't do
+MFA. Requiring MFA while leaving legacy auth open lets an attacker sign in over a legacy
+protocol and skip MFA entirely — so you close that door before requiring MFA.
+
+**Why Finance gets a session policy, not another MFA policy:** CA002 already gives
+Finance MFA. A second "require MFA" there would be redundant. A department policy only
+earns its place if it's *stricter* — here, shorter sessions for the sensitive-data team.
+
+![All three policies enforced](screenshots/04-ca-policies-all-on.png)
+
+---
+
+## 5. Testing & proof
+
+Every policy was validated in **report-only**, then enforced and re-tested.
+
+**Report-only first (the lifecycle):** before enforcing, the sign-in's **Report-only**
+tab shows what *would* happen — CA002 would require MFA (`User action required`), CA201's
+session control would apply — without actually challenging the user. This is the safe way
+to see a policy's impact against real sign-ins before flipping it on.
+
+![Report-only results on a sign-in](screenshots/05a-testing-report-only-tab.png)
+![Report-only policy detail — matched, user action required](screenshots/05b-testing-report-only-detail.png)
+
+**Normal user (David Clarke, Finance):** after enforcement, David was forced through MFA
+setup (no skip); the policy detail shows **Matched** + Grant **Satisfied**.
+
+![David — CA002 enforced, satisfied](screenshots/05c-testing-david-mfa-enforced.png)
+
+**Break-glass (svc-ea01):** signs in without the *custom* MFA policy applying because
+it's excluded — the policy detail shows the user assignment as **Not matched**. This
+proves the exclusion works.
+
+![Break-glass excluded — Not matched](screenshots/05d-testing-breakglass-not-matched.png)
+
+---
+
+## 6. Group-based licensing
+
+Licences are assigned to the **dynamic groups**, not to individual users — so entitlement
+self-maintains off the same Department attribute that drives membership.
+
+- **Microsoft Intune Plan 1** and **Microsoft Entra ID P2** assigned to `SG-IT`, `SG-HR`,
+  `SG-Finance`, `SG-Sales`.
+- Every member **inherits** both licences automatically.
+
+**Why it matters:** a new hire with `department = Finance` auto-joins `SG-Finance` and is
+**auto-licensed** with no admin action; a leaver's attribute change removes them from the
+group and **auto-reclaims** the seat. This is the same self-maintaining pattern as the
+dynamic groups, extended to entitlement — it's how real orgs avoid paying for ghost
+licences on people who have left.
+
+**Single source of truth:** John Smith initially had a *direct* per-user Intune licence.
+I removed it so his licence now comes **only** from `SG-IT` — one source of truth, no
+duplicate assignments to reason about.
+
+**Gotcha (real):** group-based licensing fails for any user without a **Usage location**
+set — it surfaces as a red error on the group/user under *Errors & Issues*. Set the usage
+location and the group re-processes automatically.
+
+![Intune licensing — before (John direct + groups)](screenshots/08-licensing-intune-before-john-direct.png)
+![Intune licensing — after (groups only, John inherited)](screenshots/09-licensing-intune-after-groups-only.png)
+![Entra ID P2 assigned to the four groups](screenshots/10-licensing-p2-assign-to-groups.png)
+
+---
+
+## 7. Device enrolment (Entra join + Intune) — and the troubleshooting
+
+Goal: get the Windows 11 VM joined to the tenant and managed by Intune, then prove it.
+The happy path is short; the real learning was in the failures.
+
+### The join
+
+The VM was **Entra-joined** (not registered). `dsregcmd /status` confirms a genuine
+corporate join:
+
+- `AzureAdJoined : YES` — the device is joined to the tenant
+- `AzureAdPrt : YES` — Primary Refresh Token present (device-wide SSO; only a real join
+  gets this — proves join, not register)
+- `DomainJoined : NO` — expected; this is cloud-only, no on-prem AD
+
+![dsregcmd — AzureAdJoined: YES](screenshots/14-dsregcmd-entra-joined.png)
+![dsregcmd — AzureAdPrt: YES (real join, not register)](screenshots/14b-dsregcmd-prt.png)
+
+### BitLocker recovery via Entra key escrow
+
+On the Entra join, Windows **automatic device encryption** turned BitLocker on (the VM
+has TPM 2.0 + Secure Boot). A later **Secure Boot `dbx` change** altered the measurement
+BitLocker seals its key to, so it dropped to recovery. Because the device is Entra-joined,
+the recovery key was **auto-escrowed to Entra** — I retrieved it from the directory and
+unlocked the drive. This both unblocked me and **proves key escrow works** for
+Entra-joined devices. (The TPM-attestation errors in the enrolment log are a VirtualBox
+artifact — a virtual TPM has no manufacturer EK certificate — and don't affect enrolment.)
+
+![BitLocker recovery — Secure Boot policy changed](screenshots/13-bitlocker-recovery-secureboot.png)
+
+### The enrolment failure, diagnosed to root cause
+
+The device was Entra-joined but showed **MDM: None** — joined, but not Intune-managed.
+
+![Device joined, but MDM: None](screenshots/12-device-joined-owner-ga-mdm-none.png)
+
+**Root cause 1 — MDM user scope.** Auto-MDM enrolment never fired because the **MDM user
+scope** (Entra → Mobility (MDM and MAM) → Microsoft Intune) was set to **None**. Setting
+it to **All** fixes enrolment going forward — but doesn't retroactively enrol a device
+that already joined, so I triggered it manually with `deviceenroller.exe /c /AutoEnrollMDM`.
+
+![MDM user scope was None](screenshots/11-mdm-scope-none-rootcause.png)
+
+**Root cause 2 — Conditional Access blocking the enrolment token.** It still failed, with
+**Event ID 76** in the enrolment log: `Auto MDM Enroll: Device Credential (0x0), Failed
+(Unknown Win32 Error code: 0x8018002a)`. The device-credential enrolment has to get a
+token for the Intune enrolment endpoint — and **CA002 (Require MFA, all cloud apps)** sat
+in front of it. A device credential **cannot perform interactive MFA**, so the token
+request was blocked. A blanket "require MFA on everything" policy breaks device
+enrolment.
+
+![Enrolment error — Event 76, 0x8018002a](screenshots/15-enroll-error-event76-0x8018002a.png)
+
+**The fix.** In production the correct remediation is to **exclude the Microsoft Intune /
+Microsoft Intune Enrollment cloud apps** from the MFA policy, so enrolment can complete
+while MFA stays enforced everywhere else. In this trial tenant those app service
+principals weren't provisioned yet, so they weren't selectable in the exclusion picker —
+so for the lab I **temporarily disabled CA002**, re-ran the enrolment, then re-enabled it.
+
+![CA002 temporarily disabled for enrolment](screenshots/16-ca002-disabled-for-enroll.png)
+![Enrolment-app exclusion not available in the trial tenant](screenshots/20-enroll-exclusion-not-available.png)
+
+**Success.** The retry logged **Event ID 75** — `Auto MDM Enroll: Device Credential
+(0x0), Succeeded` — and the device now shows **MDM: Microsoft Intune, Compliant: Yes** in
+both Entra and the Intune admin center.
+
+![Enrolment success — Event 75](screenshots/17-enroll-success-event75.png)
+![Device — Entra: MDM Microsoft Intune, Compliant](screenshots/18-device-enrolled-entra-compliant.png)
+![Device in the Intune admin center — Corporate, Compliant](screenshots/19-device-in-intune-compliant.png)
+
+> **Acknowledged mistake / lesson:** the VM was Entra-joined using the **Global Admin**
+> account rather than a standard departmental user. That's the wrong pattern — GAs should
+> be cloud-only and never own or operate endpoints. Noted here deliberately: in the next
+> iteration the endpoint is enrolled as a standard user, with the GA left off the device.
+
+---
+
+## 8. Detection & alerting with Microsoft Sentinel
+
+Section 3 named the real control for a break-glass account: **alerting on any use**. The
+account should never sign in, so every sign-in is an investigation trigger. This section is
+where that control was actually built — in **Microsoft Sentinel**, Microsoft's SIEM, which
+collects logs into one workspace and runs scheduled queries that raise an alert, and open an
+incident, when they match.
+
+> **Portal note:** Sentinel is now operated from the **Microsoft Defender portal**
+> ("unified SecOps"), not the standalone Azure view — so the analytics rule is authored
+> there. The move changed the address, not the workflow.
+
+### The pipeline
+
+A detection rule is only as good as the data under it, so the plumbing comes first:
+
+- An **Azure subscription** (trial, Owner) and a **Log Analytics workspace**
+  (`law-westbridge-lab`, UK South) — the store every log lands in.
+- **Microsoft Sentinel** enabled on that workspace (trial — 10 GB/day free).
+- The **Microsoft Entra ID** solution installed from the **Content hub**, which supplies the
+  data connector and rule templates.
+- The **Microsoft Entra ID data connector** wired up with **Sign-In Logs** turned on, so
+  every sign-in flows into the workspace.
+
+![Azure subscription active](screenshots/22-azure-subscription-active.png)
+![Log Analytics workspace — review + create](screenshots/23-law-create-review.png)
+![Workspace deployed](screenshots/24-law-deployment-complete.png)
+![Sentinel free trial active](screenshots/25-sentinel-trial-activated.png)
+![Entra ID solution in Content hub](screenshots/26-contenthub-entra-id-solution.png)
+![Entra ID connector — not yet connected](screenshots/27-connector-entra-id-disconnected.png)
+![Sign-In Logs selected, applied](screenshots/28-connector-signin-logs-apply.png)
+![Connector active, data flowing](screenshots/29-connector-active-data-received.png)
+
+> **Two properties of log ingestion that bite you:** it's **forward-only** (only sign-ins
+> *after* the connector goes live are captured — nothing backfills), and it's **delayed** (a
+> sign-in takes roughly 15–30 minutes to surface in the table). Both matter for the rule's
+> look-back window below.
+
+### Verifying the data (KQL)
+
+Before writing a rule, I confirmed the sign-ins were actually landing — a quick KQL query in
+**Logs**:
+
+```
+SigninLogs
+| where UserPrincipalName contains "svc-ea01"
+```
+
+The column that matters is **ResultType** — the outcome code: `0` = success, `50126` =
+wrong password (the same code family the Entra sign-in screen surfaces).
+
+![svc-ea01 sign-ins in Logs](screenshots/30-logs-kql-svc-ea01-signins.png)
+
+> **Honest note:** the sign-ins here are my **own test logins**, including a run of failed
+> password attempts while provisioning the account — not a real attack. It's useful anyway:
+> a burst of failures followed by a success is precisely the shape of a password-guessing
+> attack, so it's a faithful test of what the rule is meant to catch.
+
+### The detection rule
+
+A **scheduled analytics rule** — a saved query Sentinel runs on a timer, raising an alert
+whenever it returns a hit:
+
+- **Query:** the same KQL (any `svc-ea01` sign-in)
+- **Severity: High** — break-glass use is never routine
+- **MITRE ATT&CK: T1078 — Valid Accounts** (an attacker abusing a legitimate account)
+- **Schedule:** runs every **5 minutes**, looking back **4 hours**
+- **Entity mapping:** Account = `UserPrincipalName`, so the account surfaces as an
+  investigable **entity** on the alert, not as plain text
+- **Event grouping:** all matching sign-ins collapsed into **one** alert
+- **Suppression:** on (5 hours) — fire once, then stay quiet, so the rule doesn't spam itself
+- **Creates an incident** — the case an analyst actually works
+
+![Rule — General + MITRE mapping](screenshots/31-rule-general-mitre-t1078.png)
+![Rule logic + results simulation](screenshots/32-rule-logic-simulation.png)
+![Query test — events returned](screenshots/33-rule-query-test-results.png)
+![Incident settings](screenshots/34-rule-incident-settings.png)
+![Review — validation passed](screenshots/35-rule-review-validation-passed.png)
+
+> **A real misstep, kept in:** the first attempt set the **look-back to 1 hour**, and the
+> test returned nothing. With ingestion running 15–30 minutes behind, a one-hour window can
+> miss events entirely. Widening it to **4 hours** fixed it. The lesson generalises: the
+> look-back must exceed the ingestion delay, or the rule silently under-fires.
+
+### The result
+
+The rule ran on its own schedule and raised a **High-severity incident** — *"Break-glass
+account used - svc-ea01 sign-in"*:
+
+- **Detection source:** Scheduled · **Service source:** Microsoft Sentinel
+- **Category:** Initial Access · **24** related sign-in events
+- `svc-ea01` mapped as the account **entity**
+
+That closes the loop end to end: **sign-in → Entra → connector → workspace → rule → alert →
+incident** — the full detection chain working with no one watching.
+
+![Alert fired — break-glass sign-in](screenshots/36-alert-fired-breakglass-signin.png)
+
+### Distinct from Identity Protection
+
+Entra **ID Protection** independently flags `svc-ea01` as **at risk** — a separate control
+worth not conflating:
+- the **Sentinel rule** is a detection **I authored**;
+- the **Identity Protection flag** is Microsoft's **built-in** risk engine, automatic.
+
+Two mechanisms, one intent — keep eyes on this account.
+
+### Next step
+
+A **playbook** (Logic App) to **auto-notify** admins by email or Teams when the rule fires —
+turning the alert into the "someone opened the emergency account" message that this whole
+control was aiming at. The Sentinel lab runs on the free tier (10 GB/day); `rg-sentinel-lab`
+gets **torn down** once the write-up is done, to keep it at zero cost.
+
+---
+
+## Key findings / lessons learned
+
+- **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
+  enrolment can't satisfy MFA, so it fails with `0x8018002a`. Fix by **scoping an
+  exclusion** for the enrolment apps and **testing in report-only first** — not by
+  disabling MFA at scale. (Disabling the policy was a one-device *lab* shortcut.)
+- **MDM user scope must be set *before* the join**, or auto-enrolment silently no-ops —
+  the device joins Entra but never lands in Intune.
+- **BitLocker key escrow to Entra works** and is the recovery path for Entra-joined
+  devices — confirmed by recovering the key after a Secure Boot change forced recovery.
+- **GAs don't own or operate endpoints.** Caught myself joining the VM as the Global
+  Admin; corrected as a least-privilege lesson.
+- **Keep multiple tenants isolated in the browser.** Stale sessions from old/abandoned
+  tenants cached in one browser caused cross-tenant sign-in errors (AADSTS50020,
+  "username/MFA incorrect"). The fix is separate browser profiles / tenant-specific URLs —
+  a browser session is an identity that outlives what you think you're logged in as.
+- **Report-only is not "off."** It evaluates and logs every sign-in without enforcing —
+  results live in **Sign-in logs → Report-only**, not in the Audit log.
+- **Audit log vs Sign-in log:** audit = directory *changes* (who did what admin action);
+  sign-in = who *authenticated*, from where, and which CA policies applied.
+- **An enabled button is not permission.** Permission is enforced on click. Always verify
+  the acting principal — portal identity ≠ OS login.
+- **Cached sessions beat new policy.** Conditional Access applies at **token issuance**,
+  not retroactively; a live browser session persists until it expires or is revoked.
+  Mitigate with **sign-in frequency**, **no persistent browser**, and **revoke sessions**.
+- **Microsoft's admin-portal MFA mandate is separate** from custom CA, and now applies to
+  **all** admins including break-glass — so break-glass carries a registered strong method.
+- **Log ingestion is forward-only and delayed.** A scheduled rule only sees sign-ins that
+  arrive *after* the connector is live, and events take roughly 15–30 minutes to land — so a
+  look-back window shorter than that delay silently misses them. Size the window to the
+  ingestion lag, not to the clock.
+- **A SIEM turns a log into a detection.** Reading a sign-in log by hand is manual and
+  after-the-fact; a scheduled analytics rule evaluates it on a timer and opens an incident
+  automatically — detection that runs without anyone watching.
+
+---
+
+## Roadmap (next phases)
+
+- **Intune compliance policy** + CA **"require compliant device"** — flip the VM to
+  non-compliant and watch Entra block access (the guard-plus-device-check demo, end to end)
+- **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
+- **Named locations** + block access outside the UK (location-based CA)
+- **Impossible-travel** detection via Entra ID Protection (risk-based CA), tested with a VPN
+- **PIM** (just-in-time admin) — eligible instead of standing Global Admin
+- **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
+- **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
+  admins when the Sentinel rule fires (the alert itself is built — see Section 8)
+- **FIDO2 security key** for break-glass (independent of the daily admin's phone)
+- **SSPR** (self-service password reset)
