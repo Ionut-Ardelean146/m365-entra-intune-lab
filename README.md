@@ -5,8 +5,9 @@ management** and **endpoint management**: Entra ID identity administration,
 attribute-driven dynamic groups, group-based licensing, least-privilege admin with a
 break-glass account, a governed **Conditional Access** deployment taken through the full
 report-only → enforce lifecycle, **Intune** device enrolment with the real-world
-troubleshooting that came with it, and a **Microsoft Sentinel** detection rule that
-alerts when the break-glass account is used.
+troubleshooting that came with it, a **Microsoft Sentinel** detection rule that
+alerts when the break-glass account is used, and a **device-compliance baseline enforced
+by Conditional Access**.
 
 > **Scope / honesty note:** This is a personal lab in a Microsoft trial tenant for a
 > fictional company ("Westbridge Consulting"). It is **not** a production environment.
@@ -30,6 +31,9 @@ alerts when the break-glass account is used.
   happened
 - **Microsoft Sentinel (SIEM)** — shipping sign-in logs to a Log Analytics workspace,
   authoring a KQL detection rule, and raising an alert/incident on any break-glass account use
+- **Device compliance + Conditional Access "require compliant device"** — an Intune health
+  baseline enforced by a CA gate (report-only → enforce), proven end-to-end by breaking a
+  device into non-compliance, watching Entra block access, then remediating
 
 ---
 
@@ -135,6 +139,7 @@ break-glass excluded, and deployed **report-only first**, then enforced.
 |---|---|---|---|
 | CA001 | Block legacy authentication | All users | Block |
 | CA002 | Require MFA | All users (excl. break-glass) | Require MFA |
+| CA003 | Require compliant device | Pilot user (scoped) | Require device compliant |
 | CA201 | Finance — session controls | SG-Finance | Sign-in frequency (4h) |
 
 **Why block legacy auth first:** legacy protocols (IMAP/POP/SMTP, old Office) can't do
@@ -144,6 +149,8 @@ protocol and skip MFA entirely — so you close that door before requiring MFA.
 **Why Finance gets a session policy, not another MFA policy:** CA002 already gives
 Finance MFA. A second "require MFA" there would be redundant. A department policy only
 earns its place if it's *stricter* — here, shorter sessions for the sensitive-data team.
+
+*(CA003 — require compliant device — is built and tested in Section 9.)*
 
 ![All three policies enforced](screenshots/04-ca-policies-all-on.png)
 
@@ -304,8 +311,6 @@ A detection rule is only as good as the data under it, so the plumbing comes fir
 - The **Microsoft Entra ID data connector** wired up with **Sign-In Logs** turned on, so
   every sign-in flows into the workspace.
 
-![Azure subscription active](screenshots/22-azure-subscription-active.png)
-![Log Analytics workspace — review + create](screenshots/23-law-create-review.png)
 ![Workspace deployed](screenshots/24-law-deployment-complete.png)
 ![Sentinel free trial active](screenshots/25-sentinel-trial-activated.png)
 ![Entra ID solution in Content hub](screenshots/26-contenthub-entra-id-solution.png)
@@ -396,6 +401,109 @@ gets **torn down** once the write-up is done, to keep it at zero cost.
 
 ---
 
+## 9. Device compliance + Conditional Access "require compliant device"
+
+Section 4 built Conditional Access; Section 7 produced a managed, enrolled device. This
+section connects them: an **Intune compliance policy** that defines what a healthy device
+is, and a **Conditional Access policy** that blocks access when a device isn't healthy. The
+compliance policy is the health check; Conditional Access is the gate that enforces it —
+neither does the job alone.
+
+**How the two pieces fit together.** A compliance policy only *labels* a device: it checks
+the device against its rules and marks it **Compliant** or **Not compliant**. It blocks
+nothing. The CA control *"require device to be marked as compliant"* is a built-in control
+that *reads* that mark at sign-in and blocks the user if it says Not compliant. The two are
+joined by one thing on the device — the compliance flag. The policy sets it, CA reads it,
+and CA never sees the individual rules — only whether the device passed. That one
+true/false flag is the only thing that passes between Intune and Entra.
+
+### Fix the fail-open default first
+
+With **zero** compliance policies in place, the test VM already reported **Compliant** —
+because the tenant default *"Mark devices with no compliance policy assigned as"* ships set
+to **Compliant** (fail-open). That's there to make onboarding easy, not
+because it's safe: a device nobody has checked shouldn't be trusted. Flipped it to **Not compliant** so a
+device has to *earn* Compliant by passing a real policy.
+
+![Compliance default set to Not compliant (fail-closed)](screenshots/47-compliance-default-failclosed.png)
+
+> **Ordering matters.** Flip this default only once real policies cover the fleet —
+> otherwise a "require compliant device" gate would strand every un-policied device at once.
+
+### The baseline — CP-Win-Baseline
+
+A Windows 10/11 compliance policy requiring **Firewall, Antivirus, Antispyware, Microsoft
+Defender Antimalware, and Real-time protection**, assigned to **All devices** (compliance
+is a property of the machine, not the user), with the action **mark device noncompliant
+immediately**.
+
+![CP-Win-Baseline — required rules](screenshots/39-compliance-settings-defender-rules.png)
+
+What I left out was deliberate too: **BitLocker, Secure Boot and TPM** were left *Not
+configured*. They sit under *"Device Health — Microsoft Attestation Service"* and need
+the device to prove its boot state to Microsoft using a real TPM that carries a
+manufacturer certificate. The endpoint is a VirtualBox VM whose virtual TPM has no
+manufacturer certificate, so that check is unreliable — requiring them could mark the device
+Not compliant for a setup reason, not a real one. Documented as a known VM-lab limitation
+rather than faked. (The Defender-for-Endpoint risk grant was also left off — MDE isn't
+onboarded, so it has no score to read.)
+
+After a forced sync the device re-evaluated against the real policy and reported
+**Compliant** — this time *earned* by passing the five rules, not handed out by the
+fail-open default.
+
+![Device Compliant — each rule passing](screenshots/46-device-per-rule-compliant.png)
+
+### The gate — CA003: require compliant device
+
+A Conditional Access policy whose single grant control is **require device to be marked as
+compliant**, deployed **report-only first** (the same lifecycle as CA001/CA002/CA201).
+
+![CA003 — require compliant device, report-only](screenshots/48b-ca003-policy-config.png)
+
+Scoped to a **single pilot user**, not all users — on purpose:
+
+> **"Require compliant device" is the classic admin self-lockout.** The only machine the
+> admin uses here is a browser on a Linux PC, which can never be an Intune-compliant device — applying the
+> policy to all users would block the admin from the tenant on the next sign-in. Scoping to
+> a standard pilot user keeps the admin path clear. In production this covers all users,
+> with admins working from their own locked-down, compliant machines — gated the hardest, not let through.
+
+With the VM compliant, CA003 in report-only returned **Success** — Grant Controls
+**Satisfied** — meaning the device would be allowed if enforced. (The sign-in must pass the
+device identity to Entra; Microsoft Edge does this natively on an Entra-joined device, so
+the test was run in Edge.)
+
+![Report-only: Success — grant satisfied on the compliant device](screenshots/51-ca003-reportonly-success.png)
+
+### Enforce → break → block → remediate
+
+Flipped CA003 to **On**, then broke compliance deliberately — turned Windows Defender
+Firewall **off** on the VM. After Intune re-evaluated, the device flipped to **Not
+compliant**, and a fresh sign-in as the pilot user was **blocked** by Conditional Access.
+
+![Access blocked — device not compliant](screenshots/54-ca003-block-noncompliant.png)
+![Intune — device flipped to Not compliant](screenshots/55-device-noncompliant.png)
+
+The sign-in log settles it: CA003 result **Failure**, **ResultType 53000** (device
+not compliant / blocked by Conditional Access).
+
+![Sign-in log — CA003 Failure (53000)](screenshots/56-signin-logs-ca003-failure.png)
+
+> **Two timing lessons, both seen live.** The compliance flag doesn't update the instant you
+> change something — it takes a few minutes to catch up, so testing too soon still reads
+> "Compliant". And a session that's already signed in keeps working until its sign-in token
+> refreshes — the browser had to be closed and reopened to get a new token, which then
+> checked the new (Not compliant) flag and blocked. Conditional Access is checked when you
+> sign in, not again while you're already signed in.
+
+**Remediation:** turned the firewall back on → the device returned to **Compliant** → the
+pilot user got access back on their own. The control fixes itself once the device is fixed
+— the full loop: device setting → Intune result → compliance flag → Conditional Access
+decision → access blocked or allowed.
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
@@ -416,11 +524,13 @@ gets **torn down** once the write-up is done, to keep it at zero cost.
   results live in **Sign-in logs → Report-only**, not in the Audit log.
 - **Audit log vs Sign-in log:** audit = directory *changes* (who did what admin action);
   sign-in = who *authenticated*, from where, and which CA policies applied.
-- **An enabled button is not permission.** Permission is enforced on click. Always verify
-  the acting principal — portal identity ≠ OS login.
-- **Cached sessions beat new policy.** Conditional Access applies at **token issuance**,
-  not retroactively; a live browser session persists until it expires or is revoked.
-  Mitigate with **sign-in frequency**, **no persistent browser**, and **revoke sessions**.
+- **A clickable button isn't permission.** The check happens when you click, not before.
+  Always confirm which account is actually doing the action — who you're signed in as in the
+  browser can be different from who's logged into Windows.
+- **An already-signed-in session beats a new policy.** Conditional Access is checked when
+  you sign in and get a token — not again afterwards. A browser that's already signed in
+  keeps working until the session times out or you revoke it. Limit it with **sign-in
+  frequency**, **no persistent browser session**, and **revoking sessions**.
 - **Microsoft's admin-portal MFA mandate is separate** from custom CA, and now applies to
   **all** admins including break-glass — so break-glass carries a registered strong method.
 - **Log ingestion is forward-only and delayed.** A scheduled rule only sees sign-ins that
@@ -430,13 +540,26 @@ gets **torn down** once the write-up is done, to keep it at zero cost.
 - **A SIEM turns a log into a detection.** Reading a sign-in log by hand is manual and
   after-the-fact; a scheduled analytics rule evaluates it on a timer and opens an incident
   automatically — detection that runs without anyone watching.
+- **Compliance measures; Conditional Access enforces.** They're separate systems, joined
+  only by one true/false flag on the device — Conditional Access reads the result, never the
+  individual rules.
+- **"No compliance policy assigned = Compliant" is the shipping default** (fail-open, for
+  onboarding). The safe default is to flip it to Not compliant — but only *after* your
+  policies cover the devices, or every device without a policy suddenly counts as Not compliant.
+- **Boot-security checks (BitLocker / Secure Boot / TPM) don't work reliably on a VirtualBox
+  virtual TPM** — it has no manufacturer certificate, so the device can't prove its boot
+  state. A real VM-lab limitation, documented rather than faked.
+- **"Require compliant device" is the number-one admin self-lockout.** Point it away from
+  the only machine the admin can use (here, a Linux host that can't be enrolled), or give
+  admins their own locked-down compliant machine — never let admin accounts skip the device
+  check.
+- **The compliance flag updates on a delay.** It takes a few minutes to catch up after a
+  device change; test the gate too soon and you're reading the old state.
 
 ---
 
 ## Roadmap (next phases)
 
-- **Intune compliance policy** + CA **"require compliant device"** — flip the VM to
-  non-compliant and watch Entra block access (the guard-plus-device-check demo, end to end)
 - **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
 - **Named locations** + block access outside the UK (location-based CA)
 - **Impossible-travel** detection via Entra ID Protection (risk-based CA), tested with a VPN
