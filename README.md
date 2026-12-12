@@ -6,8 +6,9 @@ attribute-driven dynamic groups, group-based licensing, least-privilege admin wi
 break-glass account, a governed **Conditional Access** deployment taken through the full
 report-only → enforce lifecycle, **Intune** device enrolment with the real-world
 troubleshooting that came with it, a **Microsoft Sentinel** detection rule that
-alerts when the break-glass account is used, and a **device-compliance baseline enforced
-by Conditional Access**.
+alerts when the break-glass account is used, a **device-compliance baseline enforced
+by Conditional Access**, and **location-based Conditional Access** that blocks sign-ins
+from outside the UK.
 
 > **Scope / honesty note:** This is a personal lab in a Microsoft trial tenant for a
 > fictional company ("Westbridge Consulting"). It is **not** a production environment.
@@ -34,6 +35,8 @@ by Conditional Access**.
 - **Device compliance + Conditional Access "require compliant device"** — an Intune health
   baseline enforced by a CA gate (report-only → enforce), proven end-to-end by breaking a
   device into non-compliance, watching Entra block access, then remediating
+- **Location-based Conditional Access** — a named location and a CA policy that blocks
+  sign-ins from outside the UK, taken report-only → enforce and proven with a VPN
 
 ---
 
@@ -141,6 +144,7 @@ break-glass excluded, and deployed **report-only first**, then enforced.
 | CA002 | Require MFA | All users (excl. break-glass) | Require MFA |
 | CA003 | Require compliant device | Pilot user (scoped) | Require device compliant |
 | CA201 | Finance — session controls | SG-Finance | Sign-in frequency (4h) |
+| CA501 | Block access from outside the UK | SG-Sales | Block |
 
 **Why block legacy auth first:** legacy protocols (IMAP/POP/SMTP, old Office) can't do
 MFA. Requiring MFA while leaving legacy auth open lets an attacker sign in over a legacy
@@ -151,6 +155,7 @@ Finance MFA. A second "require MFA" there would be redundant. A department polic
 earns its place if it's *stricter* — here, shorter sessions for the sensitive-data team.
 
 *(CA003 — require compliant device — is built and tested in Section 9.)*
+*(CA501 — block access from outside the UK — is built and tested in Section 10.)*
 
 ![All three policies enforced](screenshots/04-ca-policies-all-on.png)
 
@@ -504,6 +509,111 @@ decision → access blocked or allowed.
 
 ---
 
+## 10. Location-based Conditional Access — block access from outside the UK
+
+Section 4 built Conditional Access around *who* you are (MFA, legacy auth) and Section 9
+around *what device* you're on. This section adds a third kind of signal: *where the sign-in
+comes from*. It's two pieces working together — a **named location** that defines "the UK",
+and a Conditional Access policy that blocks anyone signing in from outside it.
+
+### The named location — "UK"
+
+A **named location** is a reusable label for a place: either a set of countries or a set of
+IP ranges, saved under a name so policies can point at it. On its own it does nothing — it's
+just the definition a policy reads.
+
+I created a **Countries** location called `UK` containing the United Kingdom, resolved **by
+IP address**. I left **"Include unknown countries/regions" off** on purpose: if Entra can't
+resolve a sign-in's country, it's treated as *not* UK, so the block still catches it. For a
+"UK-only" rule, unknown should fail closed, not slip through.
+
+![Named location "UK" — Countries, resolved by IP](screenshots/57-named-location-uk.png)
+
+### The policy — CA501
+
+Following the policy-naming standard (network/location policies live in the CA5xx range),
+the policy is **`CA501 - Sales - Block - All Apps - Outside UK`**.
+
+- **Scope:** `SG-Sales`. Sales is the *travelling* team — which makes it the policy you'd
+  argue about hardest in production, and the most honest one to demonstrate. It also keeps
+  the blast radius off the admin: John Smith is IT, not Sales, so enforcing this can't lock
+  the admin out.
+- **Exclusion:** `svc-ea01` (break-glass). Redundant here — break-glass isn't in `SG-Sales`,
+  so it was never in scope — but kept deliberately, because "break-glass is excluded from
+  every blocking policy" is a habit worth doing without thinking, for the policies where it
+  *is* load-bearing.
+- **Target resources:** all cloud apps.
+- **Grant:** **Block** — a flat deny, not a session tweak.
+
+The location logic reads backwards from how you'd say it out loud. You can't pick "everywhere
+except the UK" directly, so: **Include = Any location, Exclude = UK**. A sign-in from the UK
+lands in the excluded hole, the policy skips it, and the user is allowed. A sign-in from
+anywhere else stays in the net and is blocked.
+
+Deployed **report-only first**, the same lifecycle as every other policy here.
+
+![CA501 — SG-Sales, all cloud apps, block when outside the UK, report-only](screenshots/58-ca501-policy-config.png)
+
+> **A real misstep, kept in.** The first version of CA501 matched *nothing* — every test
+> sign-in came back "Not applied", from every country. The cause wasn't the location logic;
+> it was that **Target resources had been left empty**. A Conditional Access policy with no
+> target resource applies to no sign-in at all. What pinpointed it was the sign-in's
+> **policy-detail pane**: the red X was on the **Resource** condition, not the Location.
+> Setting target resources to all cloud apps fixed it. The lesson generalises — when a policy
+> silently does nothing, read the per-condition result in the sign-in detail; it tells you
+> exactly which assignment failed.
+
+### Report-only proof (tested with a VPN)
+
+**From the UK (no VPN):** CA501 returns **Not applied** — the Network condition is **Not
+matched**, because the UK is the excluded location. The user is allowed, exactly as intended.
+
+![Report-only: UK sign-in — Network not matched, policy not applied](screenshots/59-ca501-reportonly-uk-notapplied.png)
+
+**From outside the UK (VPN to the Netherlands):** CA501 returns **Failure** — User matched,
+Resource matched, Network **matched**, and the grant control is **Block**. In report-only
+this means *it would have blocked*.
+
+![Report-only: Netherlands sign-in — matched, would block](screenshots/60-ca501-reportonly-outside-uk-would-block.png)
+
+> **"Match" isn't good or bad on its own — it depends on the grant control.** CA501 is a
+> **Block** policy, so a *match* means *blocked*. CA003 (Section 9) is a **Grant** policy, so
+> a match there means *you must satisfy a requirement* (a compliant device). Same word on the
+> policy-detail pane, opposite outcome — worth keeping straight.
+
+### Enforce → block
+
+Flipped CA501 to **On** (safe to do: scoped to Sales, so the IT admin path stays clear),
+then signed in again from outside the UK. This time it's a real block — *"You cannot access
+this right now. Your sign-in was successful but does not meet the criteria to access this
+resource."*
+
+![Enforced: the real Conditional Access block page](screenshots/61-ca501-block-page.png)
+
+The sign-in log settles it: the out-of-UK attempt is **Failure, error 53003** (access blocked
+by Conditional Access), while the UK sign-ins in the same list come back **Success**. One
+list, both outcomes.
+
+![Sign-in log — 53003 block from outside the UK, Success from the UK](screenshots/62-signin-logs-ca501-failure.png)
+
+> **Honest lab note — check the IP Entra actually sees, not what the VPN claims.** Getting a
+> clean test took some fighting, and the reason was the VPN, not Entra. A VPN's advertised
+> country isn't the whole story: each exit node's IP carries its own geolocation, and a server
+> labelled "Bulgaria" showed up as the US in the sign-in log. The country gate decides on the
+> geolocation of whatever IP actually arrives — not the country the VPN app picked, and not
+> where you physically are. So confirm a location test against the **location field on the
+> sign-in record itself**, not the VPN client. The broader caveat stands: location-based CA is
+> a cheap, strong blast-radius reducer, but it reads a single signal — the apparent source IP —
+> so it belongs *alongside* risk and device signals, not standing on its own.
+
+### Next step
+
+The same CA engine can act on **risk** rather than a fixed geofence — Entra **ID Protection**
+scoring a sign-in as risky (impossible travel, an unfamiliar sign-in) and a risk-based policy
+stepping up or blocking on that. That's the next section.
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
@@ -555,13 +665,27 @@ decision → access blocked or allowed.
   check.
 - **The compliance flag updates on a delay.** It takes a few minutes to catch up after a
   device change; test the gate too soon and you're reading the old state.
+- **A Conditional Access policy with no target resource matches nothing.** It silently
+  applies to zero sign-ins, from every location. The sign-in's policy-detail pane shows a
+  per-condition result — the red X on **Resource** (not Location) is what pointed to the
+  cause. When a policy does nothing, read the detail pane; don't guess.
+- **"Block outside the UK" is Include *Any location*, Exclude the trusted country.** There's
+  no "everywhere except" option — you include every location and carve out the allowed one.
+  The allowed country lands in the exclusion and passes; everything else is blocked.
+- **A location policy is only as trustworthy as the IP the sign-in presents.** The country
+  Entra enforces on is the geolocation of the exit IP it sees — which can differ from the
+  country a VPN advertises (a "Bulgaria" exit geolocated to the US in testing) and never
+  matches your physical location. Verify against the location on the sign-in record, and pair
+  location CA with risk and device signals rather than leaning on it alone.
+- **"Match" depends on the grant control.** On a Block policy a matched sign-in is blocked;
+  on a Grant policy a matched sign-in must satisfy a requirement (MFA, compliant device).
+  Same word on the detail pane, opposite result.
 
 ---
 
 ## Roadmap (next phases)
 
 - **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
-- **Named locations** + block access outside the UK (location-based CA)
 - **Impossible-travel** detection via Entra ID Protection (risk-based CA), tested with a VPN
 - **PIM** (just-in-time admin) — eligible instead of standing Global Admin
 - **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
