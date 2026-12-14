@@ -270,9 +270,7 @@ enrolment.
 
 **The fix.** In production the correct remediation is to **exclude the Microsoft Intune /
 Microsoft Intune Enrollment cloud apps** from the MFA policy, so enrolment can complete
-while MFA stays enforced everywhere else. In this trial tenant those app service
-principals weren't provisioned yet, so they weren't selectable in the exclusion picker —
-so for the lab I **temporarily disabled CA002**, re-ran the enrolment, then re-enabled it.
+while MFA stays enforced everywhere else. In this trial tenant the exclusion picker only returned IntuneAuthZService and Intune CMDeviceService; the Microsoft Intune Enrollment app the fix calls for wasn't in the list to select — so for the lab I temporarily disabled CA002, re-ran the enrolment, then re-enabled it.
 
 ![CA002 temporarily disabled for enrolment](screenshots/16-ca002-disabled-for-enroll.png)
 ![Enrolment-app exclusion not available in the trial tenant](screenshots/20-enroll-exclusion-not-available.png)
