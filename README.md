@@ -270,7 +270,9 @@ enrolment.
 
 **The fix.** In production the correct remediation is to **exclude the Microsoft Intune /
 Microsoft Intune Enrollment cloud apps** from the MFA policy, so enrolment can complete
-while MFA stays enforced everywhere else. In this trial tenant the exclusion picker only returned IntuneAuthZService and Intune CMDeviceService; the Microsoft Intune Enrollment app the fix calls for wasn't in the list to select — so for the lab I temporarily disabled CA002, re-ran the enrolment, then re-enabled it.
+while MFA stays enforced everywhere else. In this trial tenant those app service
+principals weren't provisioned yet, so they weren't selectable in the exclusion picker —
+so for the lab I **temporarily disabled CA002**, re-ran the enrolment, then re-enabled it.
 
 ![CA002 temporarily disabled for enrolment](screenshots/16-ca002-disabled-for-enroll.png)
 ![Enrolment-app exclusion not available in the trial tenant](screenshots/20-enroll-exclusion-not-available.png)
@@ -612,13 +614,171 @@ stepping up or blocking on that. That's the next section.
 
 ---
 
+## 11. Risk-based Conditional Access — Entra ID Protection and automated defenses
+
+Section 10 added *where* a sign-in comes from. This section adds *risk*: Entra **ID
+Protection** scores every sign-in and every account, and a Conditional Access policy acts on
+that score. It's the richest control here — and the one that taught the most, mostly by going
+wrong.
+
+### Two engines — ID Protection scores, Conditional Access acts
+
+The split matters, because conflating the two is where the confusion starts:
+
+- **Entra ID Protection** is Microsoft's built-in risk engine. It runs detections — *atypical
+  travel*, *anonymous IP*, *malicious IP*, *password spray*, *leaked credentials* — and rolls
+  them into two scores: a **sign-in risk** (how likely *this login* isn't the real owner) and
+  a **user risk** (how likely *the account* is compromised).
+- **Conditional Access** reads that score as a condition and applies a control. CA never sees
+  the individual detections — only the resulting level (None / Low / Medium / High).
+
+ID Protection is the brain; Conditional Access is the hands.
+
+> **"Impossible travel" isn't the test vehicle.** The textbook impossible-travel case is ID
+> Protection's *atypical travel* detection — but it's an **offline** detection: computed in a
+> batch *after* the sign-in, against a baseline the engine learns over time, and deliberately
+> VPN-aware to cut false positives. So it surfaces hours later and can't be triggered on cue.
+> The controllable detection for a lab is **anonymous IP** — a sign-in over Tor fires it in
+> real time. Everything below is driven by that.
+
+### CA301 — block on High sign-in risk (Finance)
+
+A Conditional Access policy whose condition is **sign-in risk** and whose grant is **Block**:
+
+- **Name:** `CA301 - Finance - Block - High Sign-in Risk`
+- **Scope:** `SG-Finance`, excluding `svc-ea01` (break-glass)
+- **Target resources:** all cloud apps
+- **Condition:** sign-in risk **High**
+- **Grant:** **Block**
+
+Scoped to Finance on purpose — David Clarke is the test subject, and keeping it off IT means
+the admin (John Smith) can't be locked out by it. Same blast-radius logic as CA501. Deployed
+**report-only** first.
+
+> **A real misstep, kept in — the risk condition is a *set*, not a floor.** The first
+> report-only test matched nothing, even though the Tor sign-in was clearly risky. The sign-in
+> was scoring **High**; the policy had only **Medium** ticked. The sign-in-risk condition is an
+> *exact set of levels you select*, **not** "this level and above" — so a High sign-in slipped
+> straight through a Medium-only policy. The fix was to tick **High**. The lesson generalises:
+> tick every risk level you actually mean to cover; selecting one does not imply the ones above
+> it.
+
+### Report-only proof (tested over Tor)
+
+**Risky sign-in (Tor exit, anonymous IP → High):** CA301 matched — User, Resource and
+**Sign-in risk: High** all matched, grant **Block**. In report-only the result is **Failure**,
+meaning *it would have blocked*.
+
+![Report-only: High sign-in risk matched, would block](screenshots/64-ca301-reportonly-high-would-block.png)
+
+**Normal sign-in (no Tor, no risk):** CA301 returned **Not applied** — **Sign-in risk: None →
+Not matched**. The control is precise: it catches the risky login and leaves normal access
+untouched.
+
+![Report-only: normal sign-in, sign-in risk None, not applied](screenshots/65-ca301-reportonly-normal-notapplied.png)
+
+> **Sign-in risk is per-login; user risk is per-account.** CA301 reads **sign-in risk** — the
+> risk of *this* authentication. It does not read **user risk** — the standing risk on the
+> account. A clean login from a risky-standing user still scores low sign-in risk and is not
+> blocked. That distinction becomes the whole story below.
+
+### Enforce → and a self-inflicted cascade
+
+Enforced, CA301 produces the same real block page and **53003** sign-in error as CA501
+(Section 10) — a risk-driven block rather than a location-driven one. What was more instructive
+was what happened while stress-testing it: hammering the policy with repeated Tor sign-ins
+didn't just trigger CA301 — it tripped **three independent Microsoft defenses at once**,
+because a burst of logins from anonymous and malicious IPs is indistinguishable from a real
+attack.
+
+![David flagged High risk in ID Protection](screenshots/71-id-protection-david-selected-remediation.png)
+
+The sign-in log tells the layered story, and the error code identifies *which* defense fired:
+
+- **50053** — threat-intelligence **malicious-IP block** (the Tor exit was on Microsoft's
+  list; refused regardless of password)
+- **50057** — the **account was disabled** (more on who did this below)
+- **53003** — **Conditional Access block** (CA301 acting on the High sign-in risk)
+
+![Sign-in log — the three error codes across the incident](screenshots/73-signin-logs-cascade-50053-50057-53003.png)
+
+They sit at different stages of the pipeline — **credentials → account enabled? → Conditional
+Access** — so when one fails, the later stages never run (the 50053 and 50057 rows show
+Conditional Access as *Not applied*). Reading the error code tells you which layer you're
+fighting, top-down.
+
+> **A block-only risk policy has no self-service recovery.** Once David was flagged High, CA301
+> blocked every risky sign-in — and a block offers no "prove yourself" step, so he couldn't
+> remediate his own way back in. Only an admin clearing the risk restored access. The
+> evaluation rule underneath: **Block wins over every grant.** If a block policy and a
+> remediation policy both apply to the same sign-in, the block wins and the remediation never
+> runs — so a *blocked* sign-in can never self-remediate. That is the whole argument for pairing a block
+> (for the genuinely dangerous) with a remediation policy (for the recoverable), and for
+> scoping blocks carefully.
+
+### Who disabled the account — the audit log answer
+
+The **50057** (account disabled) was the surprise. The sign-in log says *what* (disabled); only
+the **audit log** says *who*. Filtering it for David's *Disable account* event and reading
+**Initiated by (actor)** gives the answer: not a human, not ID Protection, not Conditional
+Access, but an **Application** — **Microsoft Defender for Identity** (service principal,
+User-Agent `kiota-dotnet`, i.e. an automated Graph call).
+
+![Audit log — account disabled by Microsoft Defender for Identity](screenshots/74-audit-log-defender-disable-account.png)
+
+This was **Microsoft Defender's automatic attack disruption**: the clustered detections
+(password spray + malicious IP + anonymous IP) looked like a real account takeover, so Defender
+automatically **disabled** the account to contain it — one minute after the High-risk event.
+The distinction worth keeping straight:
+
+- **Entra ID Protection** scores risk; **Conditional Access** acts on the score by blocking the
+  *sign-in*. Neither disables the account.
+- **Microsoft Defender XDR** (via Defender for Identity) is a *separate* product that can act
+  to contain a threat — including disabling the **account** outright.
+
+Three different systems, three different responses, all firing on the same self-inflicted
+noise.
+
+### Recovery
+
+Getting David back took peeling the layers off in order:
+
+- **Re-enable the account** (Users → David → *Account status* → Enabled). This clears 50057;
+  nothing else can.
+- **Remediate the risk** (ID Protection → Risky users → select David → **Confirm user safe**,
+  since it genuinely was a false positive from testing). This clears the High state that CA301
+  was blocking on.
+
+![Dismiss / confirm-safe the user's risk](screenshots/72-dismiss-user-risk-confirm.png)
+
+Both propagate on a delay (a few minutes), and because Conditional Access is evaluated at
+sign-in, recovery only shows up on a **fresh, clean** (non-Tor) login — an already-attempted
+sign-in won't re-evaluate.
+
+> **Honest lab note.** The entire cascade was self-inflicted test noise — the same character as
+> the Section 8 note about the failed-password burst being my own doing. The policy was
+> configured correctly and did exactly its job; the mistake was the **test method**. Don't
+> stress-test a block policy by hammering an anonymiser against a live user you then need to
+> sign in as. And a new tenant has almost no behavioural baseline, so ID Protection is noisy
+> early — another reason to roll risk policies out report-only first, and to prefer
+> *remediation* over a *block* until the baseline matures.
+
+### Next step
+
+The counterpart to a block is a **remediation** policy. **CA302** — a **user-risk** policy
+requiring a **secure password change** — lets a flagged account self-remediate (passing the
+password change clears the user risk). It can be triggered on demand with the admin
+**"Confirm user compromised"** action and a clean browser — no Tor, no cascade.
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
   enrolment can't satisfy MFA, so it fails with `0x8018002a`. Fix by **scoping an
   exclusion** for the enrolment apps and **testing in report-only first** — not by
   disabling MFA at scale. (Disabling the policy was a one-device *lab* shortcut.)
-- **MDM user scope must be set *before* the join**, or auto-enrolment silently no-ops —
+- **MDM user scope must be set *before* the join**, or auto-enrolment never fires —
   the device joins Entra but never lands in Intune.
 - **BitLocker key escrow to Entra works** and is the recovery path for Entra-joined
   devices — confirmed by recovering the key after a Secure Boot change forced recovery.
@@ -632,9 +792,10 @@ stepping up or blocking on that. That's the next section.
   results live in **Sign-in logs → Report-only**, not in the Audit log.
 - **Audit log vs Sign-in log:** audit = directory *changes* (who did what admin action);
   sign-in = who *authenticated*, from where, and which CA policies applied.
-- **A clickable button isn't permission.** The check happens when you click, not before.
-  Always confirm which account is actually doing the action — who you're signed in as in the
-  browser can be different from who's logged into Windows.
+- **Don't read permission off the UI.** A button being clickable doesn't mean the action is
+  allowed — the check happens when you click, not before. Always confirm which account is
+  actually performing the action: who you're signed in as in the browser can differ from who's
+  logged into Windows.
 - **An already-signed-in session beats a new policy.** Conditional Access is checked when
   you sign in and get a token — not again afterwards. A browser that's already signed in
   keeps working until the session times out or you revoke it. Limit it with **sign-in
@@ -678,13 +839,33 @@ stepping up or blocking on that. That's the next section.
 - **"Match" depends on the grant control.** On a Block policy a matched sign-in is blocked;
   on a Grant policy a matched sign-in must satisfy a requirement (MFA, compliant device).
   Same word on the detail pane, opposite result.
+- **A sign-in-risk condition is a set of levels, not a floor.** Ticking Medium catches *only*
+  Medium; a High sign-in slips straight through. Select every level you mean to cover.
+- **A block-only risk policy is a dead-end.** It has no self-service remediation, and Block
+  wins over every grant — so a blocked sign-in can't self-remediate. Pair a block (for the
+  worst) with a remediation policy (for the recoverable), and clear a blocked user's risk from
+  the admin side.
+- **The error code tells you which defense fired.** `50053` = threat-intel malicious-IP block,
+  `50057` = account disabled, `53003` = Conditional Access block — at the credential, account
+  and CA stages respectively. When one fails the later stages don't run, so read the code and
+  work the layers top-down.
+- **ID Protection scores, Conditional Access acts, Defender disrupts — three separate systems.**
+  ID Protection never disables an account and CA only blocks the sign-in; the automatic
+  *account* disable came from **Microsoft Defender's attack disruption** (audit-log actor =
+  Microsoft Defender for Identity). The **audit log**, not the sign-in log, names who performed
+  an admin action.
+- **Atypical travel is an offline detection** — computed after the fact, against a learned
+  baseline, and VPN-aware — so it can't be triggered on demand. A controllable lab trigger for
+  sign-in risk is an anonymous-IP (Tor) sign-in.
 
 ---
 
 ## Roadmap (next phases)
 
 - **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
-- **Impossible-travel** detection via Entra ID Protection (risk-based CA), tested with a VPN
+- **User-risk remediation (CA302)** — a user-risk Conditional Access policy requiring a secure
+  password change, so a flagged account can self-remediate (pairs with the CA301 sign-in-risk
+  block built in Section 11)
 - **PIM** (just-in-time admin) — eligible instead of standing Global Admin
 - **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
 - **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
