@@ -41,6 +41,8 @@ Protection** — a sign-in-risk block plus a user-risk self-remediation policy.
 - **Risk-based Conditional Access** — Entra ID Protection sign-in-risk and user-risk scoring,
   a sign-in-risk **block** (CA301) and a user-risk **self-remediation** policy (CA302), plus
   the layered automated defenses (smart lockout, Defender attack disruption) seen in testing
+- **Clean re-enrolment as a standard user** — the endpoint rebuilt and joined as a departmental
+  user (not the GA), including recovering from a cached-credential lockout by knowing when to rebuild
 
 ---
 
@@ -50,7 +52,7 @@ Protection** — a sign-in-risk block plus a user-risk self-remediation policy.
 |---|---|
 | Tenant | Westbridge Consulting (M365 trial) |
 | Licensing | Microsoft Entra ID **P2** + Microsoft Intune **Plan 1** (trials), assigned via groups |
-| Test endpoint | Windows 11 VM (VirtualBox) on a Linux host — Entra-joined + Intune-enrolled (`DESKTOP-C1AJMGF`) |
+| Test endpoint | Windows 11 VM (VirtualBox) on a Linux host — Entra-joined + Intune-enrolled, owned by a standard user (`DESKTOP-PCGM7CO`, Mark Reed; re-enrolled in Section 13) |
 | Admin model | `John Smith` (daily Global Admin) + `svc-ea01` (break-glass GA) |
 | SIEM | Microsoft Sentinel on a Log Analytics workspace (`law-westbridge-lab`, UK South) |
 
@@ -887,6 +889,83 @@ break-glass **auto-notify playbook** (the Sentinel alert from Section 8).
 
 ---
 
+## 13. Re-enrolment as a standard user — the Section 7 correction
+
+Section 7 got the VM enrolled but flagged its own flaw: it was joined as the **Global Admin**.
+This section fixes that — the endpoint rebuilt and re-enrolled as a **standard departmental user**
+(Mark Reed), with the GA kept off the device. The clean result took longer than the join itself,
+because the first instinct — reusing the old VM — backfired, and the failure was the instructive
+part.
+
+### The wrong way back in — a cached-credential lockout
+
+The plan was to reuse the existing box: leave the Entra join (`dsregcmd /leave`) and re-join as
+Mark. It broke at the lock screen — after leaving the join, Windows rejected Mark's password even
+after an Entra reset, even typed character by character.
+
+The cause is a split worth meeting once: **an un-joined device validates the password offline,
+against a locally cached hash from the last successful online sign-in — not against Entra.** The
+reset never reached the box (it had left the tenant; nothing syncs to it), so the lock screen kept
+checking a stale secret while the new password only worked *online*. The tell was unmistakable —
+the **browser** signed Mark in fine (online, against Entra) while **Windows** refused the same
+password (offline, against the cache). Same credential, different validator.
+
+There was also no way around it on the machine: Windows 11 shows no **"Other user"** option once a
+single Entra account is the only profile and the join is gone, the one local account present wasn't
+an enabled tile, and there was no snapshot to roll back to.
+
+> **Cut losses — don't fight a locked VM to save a rebuild.** The goal is a *clean* device owned by
+> a standard user, which is ~15 minutes fresh. Forcing an offline password reset through Windows
+> Recovery would have been slower and more fragile than a rebuild, and would have left join cruft
+> behind. The right call was to rebuild, not to win the argument with the old box. Knowing when to
+> stop reusing a broken machine is itself the lesson.
+
+### The clean enrolment
+
+Fresh Windows 11 VM, identity correct from the first screen: signed in **as Mark Reed** — a standard
+user, not the GA. Mark passed MFA at the join, and auto-MDM completed with no intervention.
+
+`dsregcmd /status` confirms it — `AzureAdJoined: YES`, `DeviceAuthStatus: SUCCESS`, TPM-backed key:
+
+![dsregcmd — Entra-joined, device auth success](screenshots/81-dsregcmd-entra-joined-success.png)
+
+And the failure we braced for never fired. In Section 7, **CA002 (Require MFA)** blocked the
+headless device-credential enrolment token (`0x8018002a`) because a device credential can't perform
+interactive MFA. This time the join rode **Mark's own interactive sign-in** — he completed MFA
+himself at join time — so the enrolment token was issued and auto-MDM succeeded, with CA002 left
+fully enforced. No exclusion, no disabling the policy. The difference is the actor: a user joining
+interactively can satisfy MFA; the device-credential path in Section 7 couldn't.
+
+In the Intune admin center the device lands **Corporate, Compliant**, **primary user Mark Reed** —
+the ownership that was wrong before:
+
+![Intune — device Compliant, primary user Mark Reed](screenshots/82-intune-device-compliant-markreed-owner.png)
+
+Entra → Devices settles it at the directory level and shows the hygiene detail: **one device**, join
+type Microsoft Entra joined, **Owner: Mark Reed**, MDM Microsoft Intune. No stale `DESKTOP-C1AJMGF`
+record left behind — leaving the old join cleaned out its object automatically.
+
+![Entra Devices — single device, owned by Mark Reed](screenshots/83-entra-devices-markreed-single-owner.png)
+
+The sign-in log carries the whole arc in one view: Mark's failed attempts during the lockout window
+(`530003`, and `50055` — the just-reset password still in its expired/must-change state) at ~19:50,
+then the clean **Windows Sign In — Success** after the rebuild.
+
+![Sign-in log — lockout failures, then a clean Windows sign-in](screenshots/80-signin-logs-markreed-failures-then-success.png)
+
+> **The compliance flag lags across views — again.** Straight after enrolment the device blade read
+> **Compliant** while the Windows-devices list still showed **Not evaluated** for a few minutes; a
+> forced **Sync** and a short wait lined them up. Not a fault — the two views refresh on different
+> cadences, and compliance is computed and propagated only after the device reports in. The same
+> eventual-consistency pattern seen at every turn in this lab.
+
+> **Acknowledged in Section 7, corrected here.** The endpoint is now owned and operated by a standard
+> user, with the Global Admin kept off the device — cloud-only, as it should be. The detour through
+> the lockout wasn't wasted: offline cached logon, why a password reset is online-only, and the
+> judgment to rebuild rather than fight a locked box are all endpoint-support fundamentals.
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
@@ -981,12 +1060,20 @@ break-glass **auto-notify playbook** (the Sentinel alert from Section 8).
   compliance flag, risk remediation, confirm-compromised and SSPR all propagate on a delay
   (seconds to minutes). Verify the state and wait before deciding something is broken — half of
   "is this broken?" is really "has it propagated yet?"
+- **An un-joined device logs on against a cached password, not Entra.** After a device leaves the
+  Entra join, Windows validates the lock-screen password *offline* against the last cached hash — so
+  an Entra password **reset** (which only takes effect online) is rejected locally while the browser
+  signs in fine. With no reachable local account and no snapshot, recovering a locked-out un-joined
+  box isn't worth it — **rebuild** rather than fight it.
+- **A user joining interactively satisfies the MFA a device-credential enrolment can't.** Section 7's
+  `0x8018002a` was CA002 blocking the headless device-credential token. Re-enrolling by signing in
+  *as the user* at join time let them complete MFA themselves, so auto-MDM succeeded with CA002
+  untouched — the fix for the Section 7 block was the **join method**, not the policy.
 
 ---
 
 ## Roadmap (next phases)
 
-- **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
 - **PIM** (just-in-time admin) — eligible instead of standing Global Admin
 - **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
 - **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
