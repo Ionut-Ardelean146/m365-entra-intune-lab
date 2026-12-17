@@ -7,8 +7,9 @@ break-glass account, a governed **Conditional Access** deployment taken through 
 report-only → enforce lifecycle, **Intune** device enrolment with the real-world
 troubleshooting that came with it, a **Microsoft Sentinel** detection rule that
 alerts when the break-glass account is used, a **device-compliance baseline enforced
-by Conditional Access**, and **location-based Conditional Access** that blocks sign-ins
-from outside the UK.
+by Conditional Access**, **location-based Conditional Access** that blocks sign-ins
+from outside the UK, and **risk-based Conditional Access** driven by Entra **ID
+Protection** — a sign-in-risk block plus a user-risk self-remediation policy.
 
 > **Scope / honesty note:** This is a personal lab in a Microsoft trial tenant for a
 > fictional company ("Westbridge Consulting"). It is **not** a production environment.
@@ -37,6 +38,9 @@ from outside the UK.
   device into non-compliance, watching Entra block access, then remediating
 - **Location-based Conditional Access** — a named location and a CA policy that blocks
   sign-ins from outside the UK, taken report-only → enforce and proven with a VPN
+- **Risk-based Conditional Access** — Entra ID Protection sign-in-risk and user-risk scoring,
+  a sign-in-risk **block** (CA301) and a user-risk **self-remediation** policy (CA302), plus
+  the layered automated defenses (smart lockout, Defender attack disruption) seen in testing
 
 ---
 
@@ -145,6 +149,8 @@ break-glass excluded, and deployed **report-only first**, then enforced.
 | CA003 | Require compliant device | Pilot user (scoped) | Require device compliant |
 | CA201 | Finance — session controls | SG-Finance | Sign-in frequency (4h) |
 | CA501 | Block access from outside the UK | SG-Sales | Block |
+| CA301 | Block — high sign-in risk | SG-Finance | Block |
+| CA302 | Require password change — high user risk | SG-Finance | Require password change |
 
 **Why block legacy auth first:** legacy protocols (IMAP/POP/SMTP, old Office) can't do
 MFA. Requiring MFA while leaving legacy auth open lets an attacker sign in over a legacy
@@ -156,6 +162,8 @@ earns its place if it's *stricter* — here, shorter sessions for the sensitive-
 
 *(CA003 — require compliant device — is built and tested in Section 9.)*
 *(CA501 — block access from outside the UK — is built and tested in Section 10.)*
+*(CA301 — risk-based block — is built and tested in Section 11.)*
+*(CA302 — user-risk remediation — is built and tested in Section 12.)*
 
 ![All three policies enforced](screenshots/04-ca-policies-all-on.png)
 
@@ -772,6 +780,113 @@ password change clears the user risk). It can be triggered on demand with the ad
 
 ---
 
+## 12. User-risk remediation — the self-healing counterpart (CA302)
+
+Section 11 built the **block** — CA301 denies a dangerous *login* on high sign-in risk, with no
+way back for the user. This section builds its counterpart: **remediation** — CA302 lets a
+flagged *account* heal itself on high user risk. Together they're the pair the Section 11
+dead-end lesson called for: block the genuinely dangerous, give the recoverable a way back.
+
+The two map cleanly onto the two signals:
+
+- **CA301** reads **sign-in risk** (this login) → grant **Block**
+- **CA302** reads **user risk** (the account's standing) → grant **require secure password
+  change**
+
+The password change is the point: completing it **clears the user risk automatically** — the
+user recovers *themselves*, with no admin dismiss.
+
+### CA302 — require password change on High user risk (Finance)
+
+- **Name:** `CA302 - Finance - Require Password Change - High User Risk`
+- **Scope:** `SG-Finance`, excluding `svc-ea01` (break-glass)
+- **Target resources:** all cloud apps
+- **Condition:** user risk **High**
+- **Grant:** **require password change** (Entra forces **MFA** first — you can't reset a
+  password you can't prove you own)
+
+Deployed **report-only** first, the same lifecycle as every other policy here.
+
+> **High-only on purpose.** A forced password reset is a heavy control. Firing it on *Medium*
+> would nag legitimate users constantly — especially in a new tenant where ID Protection is
+> still noisy. User-risk remediation is a **High-only** control; Medium user risk is left to
+> monitoring, where it either ages out or climbs to High and gets caught here.
+
+### Report-only proof (no Tor needed)
+
+Unlike the sign-in-risk block, this one needs **no Tor** — user risk can be raised on command.
+The admin action **"Confirm user compromised"** sets the account to **High** user risk
+deterministically.
+
+![Confirm user compromised — sets user risk to High on demand](screenshots/75-confirm-user-compromised.png)
+
+> **This is the test setup, not the remediation.** Confirming compromised *creates* the risk
+> (standing in for a real attack). The remediation is the user's password change later — the
+> admin click here and the self-heal are two different steps by two different people.
+
+With David at High user risk, a clean sign-in shows the split live: **CA302** matches on **User
+risk: High** and returns **"User action required"** (it would force the password change), while
+**CA301** doesn't fire at all — the login's **sign-in risk is None**. Same clean login: the
+block ignores it, the remediation catches it.
+
+![Report-only: CA302 user risk matched, would require password change](screenshots/76-ca302-reportonly-user-risk-matched.png)
+
+### Prerequisite — enable SSPR
+
+The "secure password change" self-remediation runs on **self-service password reset**; without
+it, the forced change has nothing to complete against. Enabled SSPR under *Protection →
+Password reset* (set to **All** — admins are always enabled, so this covers end users like
+David).
+
+![SSPR enabled for all users](screenshots/77-sspr-enabled-all.png)
+
+### Enforce → self-remediation
+
+Flipped CA302 to **On** and signed in as David from a clean browser. He was taken straight into
+the **forced password change** — pass MFA, choose a new password.
+
+![Forced password change at sign-in](screenshots/78-forced-password-change.png)
+
+Completing it cleared the risk **on its own**: David flipped to **Remediated / None** in Risky
+users, with no admin dismiss. The account healed itself by doing the one thing the policy
+demanded.
+
+![David — Remediated, risk None](screenshots/79-id-protection-david-remediated.png)
+
+> **This is the "self" in self-remediation.** Contrast the two halves: CA301's **block** is a
+> dead-end — the user can't recover, an admin must clear the risk (Section 11). CA302's
+> **remediation** hands the user the fix — they clear their own risk by completing the password
+> change. Block the dangerous; let the recoverable heal themselves.
+
+### The complete risk matrix
+
+Both signals are now covered at High, with both patterns:
+
+- **Sign-in risk High → Block** (CA301)
+- **User risk High → require password change** (CA302)
+
+For completeness, the rest of the reference matrix — described, not built:
+
+- **Sign-in risk Medium → require MFA** — a legitimate remediation layer, but **redundant as a
+  gate** in this tenant (CA002 already forces MFA on every sign-in), so it would add
+  remediation, not a new challenge.
+- **User risk Medium → (nothing)** — forcing password resets on Medium is too aggressive;
+  user-risk remediation stays High-only.
+
+> **The recurring lesson, one more time: Entra is eventually consistent.** Confirm-compromised,
+> the SSPR change, and the risk clear each took a few minutes to apply — test too fast and you
+> read stale state. It has shown up at every turn in this lab (CA propagation, log ingestion,
+> the compliance flag, risk remediation). Verify the state and wait before deciding something is
+> broken.
+
+### Next step
+
+SSPR is now enabled (pulled forward from the roadmap). Remaining: **PIM** (just-in-time admin),
+**RBAC** (scoped Helpdesk Admin for Mark Reed), a **FIDO2** key for break-glass, and the
+break-glass **auto-notify playbook** (the Sentinel alert from Section 8).
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
@@ -857,15 +972,21 @@ password change clears the user risk). It can be triggered on demand with the ad
 - **Atypical travel is an offline detection** — computed after the fact, against a learned
   baseline, and VPN-aware — so it can't be triggered on demand. A controllable lab trigger for
   sign-in risk is an anonymous-IP (Tor) sign-in.
+- **User-risk remediation is self-service; a block is not.** A user-risk policy that requires a
+  secure password change lets a flagged account clear its own risk by completing the change — no
+  admin dismiss. It needs **SSPR enabled** to work, and it's a **High-only** control (forcing
+  resets on Medium would nag legitimate users). Pair it with the CA301 block: block the
+  dangerous login, let the flagged account heal itself.
+- **Entra is eventually consistent — almost nothing is instant.** CA changes, log ingestion, the
+  compliance flag, risk remediation, confirm-compromised and SSPR all propagate on a delay
+  (seconds to minutes). Verify the state and wait before deciding something is broken — half of
+  "is this broken?" is really "has it propagated yet?"
 
 ---
 
 ## Roadmap (next phases)
 
 - **Re-enrol a second device as a standard user** (not the GA) to prove the clean flow
-- **User-risk remediation (CA302)** — a user-risk Conditional Access policy requiring a secure
-  password change, so a flagged account can self-remediate (pairs with the CA301 sign-in-risk
-  block built in Section 11)
 - **PIM** (just-in-time admin) — eligible instead of standing Global Admin
 - **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
 - **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
