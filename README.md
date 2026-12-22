@@ -9,7 +9,10 @@ troubleshooting that came with it, a **Microsoft Sentinel** detection rule that
 alerts when the break-glass account is used, a **device-compliance baseline enforced
 by Conditional Access**, **location-based Conditional Access** that blocks sign-ins
 from outside the UK, and **risk-based Conditional Access** driven by Entra **ID
-Protection** — a sign-in-risk block plus a user-risk self-remediation policy.
+Protection** — a sign-in-risk block plus a user-risk self-remediation policy,
+**least-privilege just-in-time admin** via Entra **PIM** (eligible assignments and RBAC on a
+role-assignable group), and **cross-table correlation in Microsoft Sentinel** that reconstructs an
+admin's just-in-time elevation and its downstream effects from raw identity logs.
 
 > **Scope / honesty note:** This is a personal lab in a Microsoft trial tenant for a
 > fictional company ("Westbridge Consulting"). It is **not** a production environment.
@@ -43,6 +46,12 @@ Protection** — a sign-in-risk block plus a user-risk self-remediation policy.
   the layered automated defenses (smart lockout, Defender attack disruption) seen in testing
 - **Clean re-enrolment as a standard user** — the endpoint rebuilt and joined as a departmental
   user (not the GA), including recovering from a cached-credential lockout by knowing when to rebuild
+- **Least-privilege just-in-time admin (PIM + RBAC)** — Helpdesk Administrator granted to a
+  role-assignable group as an *eligible* PIM assignment, activated just-in-time with MFA + justification,
+  proven by a scoped reset that works on a standard user and is blocked against a Global Admin
+- **Reconstructing "who did what to whom" in Sentinel** — shipping Entra **audit** logs to Log Analytics
+  (and catching a silently broken forwarding pipeline), then cross-table KQL that joins an admin's actions
+  to the target's blocked sign-ins and resolves object IDs to names
 
 ---
 
@@ -966,6 +975,238 @@ then the clean **Windows Sign In — Success** after the rebuild.
 
 ---
 
+## 14. Least-privilege just-in-time admin — PIM + RBAC (Mark Reed)
+
+Section 3 assigned admin power directly to accounts and left a roadmap item: **just-in-time admin**.
+Section 12's next-step named it precisely — **PIM** plus a scoped **Helpdesk Administrator** for Mark
+Reed. This section builds it: Mark goes from "standing admin or nothing" to **zero standing privilege,
+elevated on demand**. Two layers compose:
+
+- **RBAC** decides *what* Mark can do — assigned to a **group**, never to Mark directly.
+- **PIM** decides *when* — the group holds the role as **eligible**, not active.
+
+Mark's resting state is therefore **no admin at all**:
+`Mark —(permanent member)→ SG-Helpdesk —(eligible, JIT)→ Helpdesk Administrator`.
+
+### The role-assignable group
+
+`SG-Helpdesk`, a Security group with **"Microsoft Entra roles can be assigned to the group" = Yes**, one
+permanent member (Mark). Two constraints proved in-product, both echoing the Section 2 dynamic-group rule
+from the other direction:
+
+- Turning the role-assignable toggle on **forces Membership type to Assigned** — the Dynamic option greys
+  out. (Section 2: a dynamic group can never be role-assignable. Same wall, both sides.)
+- The flag is **set-once** — you can't convert an existing group into a role-assignable one, or back.
+
+![SG-Helpdesk — role-assignable security group](screenshots/86-sg-helpdesk-group-overview.png)
+
+> **"Permanently eligible" is not standing admin.** The group holds Helpdesk Administrator as an
+> **Eligible** assignment, not Active — assigned Eligible *from the start*, never granted Active and
+> converted later (which would open a window of live standing admin, however brief). Eligibility is the
+> standing thing; the privilege stays off until activation.
+
+![Eligible assignment — SG-Helpdesk / Helpdesk Administrator](screenshots/87-eligible-assignment-verified.png)
+
+### The activation policy
+
+| Setting | Value |
+|---|---|
+| Activation maximum duration | 8 hours |
+| On activation, require | Azure MFA |
+| Require justification | Yes |
+| Require approval | No (no approver) |
+
+Approval is **off** on purpose. Self-service activation is **not** an authorization check — that decision
+already happened when Mark was made *eligible*. Activation adds an **MFA re-challenge, a logged
+justification, auto-expiry, and zero resting exposure** — not a human gate.
+
+> **Match control strength to blast radius.** Helpdesk Administrator (resets non-admin passwords, used
+> often) → self-service + MFA + audit. Global Admin (owns the tenant, rare) → add a human approver. You
+> don't put an approval bottleneck on a low-risk, high-frequency role.
+
+I also weighed **Password Administrator** (narrower — password resets only) against **Helpdesk
+Administrator** and chose Helpdesk: a real helpdesk role covers more than resets, so Password Administrator
+would have been *too* narrow. The least-privilege control here is the JIT activation, not shrinking the
+role to a single task.
+
+> **Least privilege is the narrowest role that covers the *actual* job — not the narrowest role in the
+> catalogue.**
+
+### Proof — end to end
+
+Signed in **as Mark, on his compliant Windows VM** (the box re-enrolled in Section 13).
+
+**Baseline — zero standing admin.** My roles → Eligible lists Helpdesk Administrator; Active is empty.
+
+![Mark — eligible, nothing active](screenshots/88-mark-eligible-role-before-activation.png)
+
+**Just-in-time activation** — justification + MFA, three stages to success.
+
+![Activation completed — three stages green](screenshots/99-pim-activation-stages-completed.png)
+
+**The scoped task works** — activated Mark resets a standard user's password (David Clarke, Finance).
+
+![Reset David's password — success](screenshots/92-reset-david-password-success.png)
+
+**The built-in boundary holds** — activated Mark **cannot** reset John Smith's (Global Admin) password.
+The role physically can't touch a higher-privileged admin; there's no setting for this, it's baked into
+the role.
+
+![GA password reset blocked](screenshots/94-ga-password-reset-blocked.png)
+
+Then Mark deactivates when done rather than waiting out the 8-hour expiry — a clean teardown, and every
+step above is logged (the audit trail is the whole subject of Section 15).
+
+> **PIM removes the standing *cleanup* burden, not just standing access.** Zero standing admin →
+> self-activate (justification + MFA) → scoped power for a bounded window → can reset a normal user but
+> not an admin → self-expiring. The privilege turns itself off; nobody has to remember to revoke it.
+
+---
+
+## 15. Reconstructing "who did what to whom" in Sentinel — the audit-log pipeline
+
+Section 8 stood up Microsoft Sentinel and shipped **sign-in** logs into it to alert on break-glass use.
+This section extends the pipeline to **audit** logs and asks a harder question: when an admin elevates
+just-in-time (Section 14) and acts on another user, can the SIEM reconstruct the full **who → what →
+whom**?
+
+### Why not just read the portal audit log
+
+The Entra portal audit log is flat and single-table: one real action — Mark's password reset of David —
+fans out into a dozen rows across different services (PIM, Core Directory, Self-service Password
+Management), with no way to join to sign-in context, a 30-day window, and no alerting.
+
+![Entra portal audit log — one action, many rows](screenshots/96-entra-audit-log-portal.png)
+
+### A silently broken pipeline — caught, not assumed
+
+I expected the Section 14 activation and reset events to be queryable in the workspace
+(`law-westbridge-lab`). They weren't. A recency check told the real story:
+
+```kql
+union isfuzzy=true AuditLogs, SigninLogs
+| where TimeGenerated > ago(30d)
+| summarize Count=count(), Newest=max(TimeGenerated), Oldest=min(TimeGenerated) by Type
+```
+
+**SigninLogs** newest = current; **AuditLogs** newest = frozen two weeks earlier. Every audit row came from
+a single ~13-minute window and nothing since. Root cause: the Entra diagnostic setting
+`AzureSentinel_law-westbridge-lab` had **AuditLogs unchecked** — SignInLogs was forwarding, AuditLogs was
+not. It had run for ~13 minutes when the setting was first created, then been dropped.
+
+![Root cause — AuditLogs category disabled](screenshots/97-diagnostic-setting-auditlogs-disabled.png)
+![Fix — AuditLogs re-enabled](screenshots/98-diagnostic-setting-auditlogs-enabled.png)
+
+Two hard constraints hit during the fix:
+
+- **Diagnostic settings don't backfill.** Re-enabling recovers nothing — the gap is permanent, and the
+  lost events had to be **regenerated** (re-running the Section 14 activation and reset) to get anything
+  into Sentinel at all.
+- **First-event ingestion lag.** After re-enabling, the first audit events took hours to land (pipeline
+  cold-start), then settled to ~2–3 minutes steady-state.
+
+> **Monitor log-source *health*, not just the logs.** Sign-in telemetry looked perfectly healthy and every
+> view was green while **audit logging had been silently dead for two weeks**. In a real breach that reads
+> as "who signed in" with *no record of what admin changes they made*. It only surfaced from a deliberate
+> `summarize max(TimeGenerated) by Type` recency check — the kind worth running on a schedule, with an
+> alert when a source stops ingesting. Section 8 warned that ingestion is forward-only and delayed; this
+> is the failure mode one step worse — not delayed, *stopped*.
+
+### Reconstructing the actor — reliable; the target — it depends
+
+With data flowing, **`InitiatedBy`** cleanly carries the actor on every row — either a user
+(`InitiatedBy.user.userPrincipalName`) or a service principal (the `MS-PIM` app, which performs the
+automated half of a PIM activation).
+
+![InitiatedBy — the actor (Mark Reed, or the MS-PIM service principal) on the PIM role events](screenshots/100-sentinel-auditlog-initiatedby-raw.png)
+
+The **target** is where it gets honest. There is no universal target field:
+
+- **PIM role operations** carry a clean target in `TargetResources` — the role object and the affected
+  member on an activation or deactivation.
+- **The password-reset event does not.** The `ResetPassword` operation that reaches Sentinel has an
+  **empty** target, and David — the user whose password was reset — is absent from the audit events by
+  **name *and* object ID**: `search "david"` and `search "<David's object ID>"` both return nothing
+  against AuditLogs.
+
+> **"who → what" is reliable; "who → what → *whom*" is schema-dependent per operation.** The *same* real
+> action emits several audit events across services, and the target identity sits in some and not others.
+> Admin password-reset is an unusually weak case; role, group, CA and user-management changes carry clean
+> targets. Knowing *which* operations drop the target is the actual skill — you don't assume the field is
+> always there.
+
+### Entity pivoting — finding the target across tables
+
+Entities are referenced by **immutable object ID (GUID)**, not by name — because names and UPNs change and
+an audit trail has to survive a rename. Pivoting on David's object ID across **both** tables found him —
+not in AuditLogs, but in **SigninLogs**:
+
+```kql
+union AuditLogs, SigninLogs
+| where TimeGenerated > ago(6h)
+| search "<David's object ID>"
+| project TimeGenerated, Type, OperationName, AppDisplayName, ResultType
+| sort by TimeGenerated desc
+```
+
+Every hit was a **SigninLogs** row, all **blocked by Conditional Access (ResultType 53003)** — David has
+no compliant device, so the require-compliant-device gate (Section 9) refused each attempt.
+
+> **The admin's actions live in AuditLogs; the target's activity lives in SigninLogs.** The complete
+> picture is **cross-table, keyed on the object ID** — not one magic row. That's the real shape of an
+> investigation, and it's exactly what the flat portal log can't do.
+
+### Enrichment — resolving GUIDs to names, one timeline
+
+Resolved object IDs to names with a hardcoded lookup (a manual stand-in for Sentinel's **`IdentityInfo` /
+UEBA**, which populates this automatically tenant-wide) and `union`-ed the two tables into one
+chronological, readable timeline:
+
+```kql
+let IdMap = datatable(MapId:string, MapName:string)
+[
+  "<Mark's object ID>",  "Mark Reed",
+  "<David's object ID>", "David Clarke",
+  "<John's object ID>",  "John Smith"
+];
+let AdminActions =
+    AuditLogs
+    | where TimeGenerated > ago(6h)
+    | extend Actor = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName))
+    | extend TargetId = tostring(TargetResources[0].id)
+    | join kind=leftouter (IdMap) on $left.TargetId == $right.MapId
+    | project TimeGenerated, Who=Actor, Action=OperationName, ToWhom=coalesce(MapName, tostring(TargetResources[0].displayName), "-"), Result;
+let AccessAttempts =
+    SigninLogs
+    | where TimeGenerated > ago(6h)
+    | where UserId == "<David's object ID>"
+    | project TimeGenerated, Who=UserPrincipalName, Action=strcat("Sign-in: ", AppDisplayName), ToWhom="(self)", Result=strcat("Blocked by CA (", tostring(ResultType), ")");
+union AdminActions, AccessAttempts
+| sort by TimeGenerated asc
+```
+
+The result reads as a plain-English incident: **Mark Reed** deactivates then re-activates Helpdesk
+Administrator (PIM), looks up a user and runs a `ResetPassword`; **David Clarke** then attempts to sign in
+repeatedly — Azure Portal, OfficeHome, Office 365 — every one **blocked by CA (53003)**. The one honest
+cell: the `ResetPassword` rows show `ToWhom = "-"`, the operation whose target the audit event doesn't
+carry. The limitation is visible, not hidden.
+
+![Named cross-table timeline — the enrichment payoff](screenshots/101-sentinel-named-timeline-enrichment.png)
+
+> **This is what a SIEM adds over the portal, which can neither join tables nor resolve GUIDs.** Assembling
+> fragmented, ID-keyed telemetry into a named human narrative *is* the SOC analyst's work — if the SIEM
+> handed it over as a finished sentence, the analyst role wouldn't need to exist. GUID→name resolution via
+> a join (`IdentityInfo` in production) is the enrichment step that makes the raw data legible.
+
+### Next step
+
+Two follow-ups: replace the hardcoded `IdMap` with a real **`join` to `IdentityInfo`** (needs UEBA /
+Entity behavior enabled) so GUID→name resolution is automatic and tenant-wide; and add a **scheduled
+health rule** that alerts when a log source stops ingesting — the gap this section opened with should never
+go two weeks unnoticed.
+
+---
+
 ## Key findings / lessons learned
 
 - **A blanket "require MFA on everything" blocks MDM enrolment.** The device-credential
@@ -1069,14 +1310,37 @@ then the clean **Windows Sign In — Success** after the rebuild.
   `0x8018002a` was CA002 blocking the headless device-credential token. Re-enrolling by signing in
   *as the user* at join time let them complete MFA themselves, so auto-MDM succeeded with CA002
   untouched — the fix for the Section 7 block was the **join method**, not the policy.
+- **Eligible is the standing thing, not the privilege (PIM).** A "permanently eligible" PIM assignment
+  grants no live admin — the role is off until the user activates it (MFA + justification), auto-expires,
+  and self-deactivates. Assign *eligible* directly; never grant active and convert it, which opens a
+  standing-admin window.
+- **A role-assignable group can't be dynamic, and the flag is set-once.** Turning on "Entra roles can be
+  assigned to this group" forces Assigned membership and can't be reversed — the same wall as the Section 2
+  rule that a dynamic group can't hold a role, seen from the other side.
+- **There's no universal "target" field in the audit log.** The same admin action emits several events
+  across services (PIM, Core Directory, SSPR), and the target identity is present in some and absent in
+  others — a PIM role op carries it, an admin password-reset doesn't. "who did it" is reliable; "who they
+  did it *to*" is operation-dependent.
+- **Correlate across tables on the object ID, not the name.** The admin's actions are in AuditLogs, the
+  target's activity is in SigninLogs, and entities are keyed by immutable GUID (names change, GUIDs don't).
+  Pivoting on the object ID across both tables is how you reconstruct who → what → whom; enrichment
+  (`IdentityInfo` / a join) turns the GUIDs back into names.
+- **Diagnostic settings don't backfill, and a dead log source stays green.** Audit forwarding was silently
+  off for two weeks while sign-in logs flowed and every view looked healthy; re-enabling recovered nothing.
+  Monitor log-source *health* (a scheduled `max(TimeGenerated) by Type` check), not just the logs — "is it
+  broken?" includes "has it been ingesting at all?".
 
 ---
 
 ## Roadmap (next phases)
 
-- **PIM** (just-in-time admin) — eligible instead of standing Global Admin
-- **RBAC**: scoped Helpdesk Administrator via a role-assignable group (Mark Reed)
 - **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
   admins when the Sentinel rule fires (the alert itself is built — see Section 8)
 - **FIDO2 security key** for break-glass (independent of the daily admin's phone)
-- **SSPR** (self-service password reset)
+- **Automatic GUID→name enrichment** — replace the hardcoded `IdMap` (Section 15) with a `join` to
+  **`IdentityInfo`** (UEBA / Entity behavior), so resolution is automatic and tenant-wide
+- **Log-source health alert** — a scheduled rule that fires when a data source stops ingesting, so a
+  broken forwarder (Section 15) can't go unnoticed again
+
+*(Done since the first draft of this roadmap: **PIM** + **RBAC** scoped Helpdesk Admin for Mark Reed —
+Section 14; **SSPR** — Section 12.)*
