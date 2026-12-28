@@ -52,6 +52,12 @@ admin's just-in-time elevation and its downstream effects from raw identity logs
 - **Reconstructing "who did what to whom" in Sentinel** — shipping Entra **audit** logs to Log Analytics
   (and catching a silently broken forwarding pipeline), then cross-table KQL that joins an admin's actions
   to the target's blocked sign-ins and resolves object IDs to names
+- **Log-source health monitoring** — a scheduled "roll-call" KQL rule that alerts when an expected source
+  (SigninLogs / AuditLogs) stops ingesting, closing the Section 15 blind spot; proven by a live
+  benign-true-positive fire
+- **SOAR — automated response** — a Sentinel **playbook** (Logic App) that auto-comments on the break-glass
+  case via an **automation rule**, taken end-to-end through two separate permission layers and a 403, and
+  proven on a live fresh sign-in
 
 ---
 
@@ -64,6 +70,7 @@ admin's just-in-time elevation and its downstream effects from raw identity logs
 | Test endpoint | Windows 11 VM (VirtualBox) on a Linux host — Entra-joined + Intune-enrolled, owned by a standard user (`DESKTOP-PCGM7CO`, Mark Reed; re-enrolled in Section 13) |
 | Admin model | `John Smith` (daily Global Admin) + `svc-ea01` (break-glass GA) |
 | SIEM | Microsoft Sentinel on a Log Analytics workspace (`law-westbridge-lab`, UK South) |
+| SOAR | `PB-Notify-BreakGlass` playbook (Logic App, Consumption) + `AR-Notify-BreakGlass` automation rule — auto-comments the break-glass case |
 
 ---
 
@@ -418,10 +425,12 @@ Two mechanisms, one intent — keep eyes on this account.
 
 ### Next step
 
-A **playbook** (Logic App) to **auto-notify** admins by email or Teams when the rule fires —
-turning the alert into the "someone opened the emergency account" message that this whole
-control was aiming at. The Sentinel lab runs on the free tier (10 GB/day); `rg-sentinel-lab`
-gets **torn down** once the write-up is done, to keep it at zero cost.
+A **playbook** (Logic App) to **auto-notify** when the rule fires — turning the alert into an
+actioned response. **Built in Section 17**: the email route hit a no-mailbox wall (the tenant has
+no Exchange Online), so it posts a comment onto the case instead — the same detection → automation
+rule → playbook → action chain, just a different delivery channel. The Sentinel lab runs on the
+free tier (10 GB/day); `rg-sentinel-lab` gets **torn down** once the write-up is done, to keep it
+at zero cost.
 
 ---
 
@@ -1159,8 +1168,8 @@ no compliant device, so the require-compliant-device gate (Section 9) refused ea
 ### Enrichment — resolving GUIDs to names, one timeline
 
 Resolved object IDs to names with a hardcoded lookup (a manual stand-in for Sentinel's **`IdentityInfo` /
-UEBA**, which populates this automatically tenant-wide) and `union`-ed the two tables into one
-chronological, readable timeline:
+UEBA**, which populates this automatically tenant-wide) and **`union`-ed** the two tables — stacking the rows
+of both into one combined result — then sorted them into one chronological, readable timeline:
 
 ```kql
 let IdMap = datatable(MapId:string, MapName:string)
@@ -1193,17 +1202,334 @@ carry. The limitation is visible, not hidden.
 
 ![Named cross-table timeline — the enrichment payoff](screenshots/101-sentinel-named-timeline-enrichment.png)
 
-> **This is what a SIEM adds over the portal, which can neither join tables nor resolve GUIDs.** Assembling
-> fragmented, ID-keyed telemetry into a named human narrative *is* the SOC analyst's work — if the SIEM
-> handed it over as a finished sentence, the analyst role wouldn't need to exist. GUID→name resolution via
-> a join (`IdentityInfo` in production) is the enrichment step that makes the raw data legible.
+> **This is what a SIEM adds over the portal** — which can neither join tables nor resolve GUIDs. Pulling
+> fragmented, ID-keyed telemetry into one named, readable timeline (GUID→name via a join; `IdentityInfo` in
+> production) is the enrichment that makes the raw data *legible*. But legible is where the tooling stops and
+> the analyst starts: deciding whether it's actually an attack, unblocking a false positive, and handling the
+> novel cases no playbook covers is judgment work a SIEM can't hand over finished. The enrichment saves the
+> analyst's time — it doesn't replace the analyst.
 
 ### Next step
 
 Two follow-ups: replace the hardcoded `IdMap` with a real **`join` to `IdentityInfo`** (needs UEBA /
 Entity behavior enabled) so GUID→name resolution is automatic and tenant-wide; and add a **scheduled
-health rule** that alerts when a log source stops ingesting — the gap this section opened with should never
-go two weeks unnoticed.
+health rule** that alerts when a log source stops ingesting — **built in Section 16** — so the gap this
+section opened with can't go two weeks unnoticed again.
+
+---
+
+## 16. Log-source health alert — detecting a dead data source
+
+Section 15 opened on a failure that nearly went unnoticed: audit-log forwarding was silently dead for two
+weeks while every view stayed green. That section's closing lesson — *monitor log-source health, not just the
+logs* — is the roadmap item this section builds: a scheduled rule that fires when an expected data source
+stops ingesting, so a broken forwarder can't go two weeks unseen again.
+
+> **Portal note:** same as Section 8 — the rule is authored in the **Defender portal** (Microsoft Sentinel →
+> Configuration → Analytics), and the KQL was drafted and tested first in **Investigation & response →
+> Hunting → Advanced hunting**.
+
+### The "roll call" query
+
+A normal detection rule looks for something *bad that happened*. This one looks for something *good that
+stopped happening* — the **absence** of data. That flips the usual pattern: you can't query rows that were
+never ingested, so you anchor on the sources you *expect* and check each one's most-recent timestamp against
+a silence threshold.
+
+```kql
+let SilenceThreshold = 48h;
+let ExpectedSources = datatable(TableName:string)
+[
+    "SigninLogs",
+    "AuditLogs"
+];
+let ActualIngestion =
+    union isfuzzy=true
+        (SigninLogs | where TimeGenerated > ago(14d) | summarize LastSeen = max(TimeGenerated) | extend TableName = "SigninLogs"),
+        (AuditLogs  | where TimeGenerated > ago(14d) | summarize LastSeen = max(TimeGenerated) | extend TableName = "AuditLogs");
+ExpectedSources
+| join kind=leftouter ActualIngestion on TableName
+| extend SilentFor = now() - LastSeen
+| where isnull(LastSeen) or SilentFor > SilenceThreshold
+| project TableName, LastSeen, SilentForHours = round(SilentFor / 1h, 1)
+```
+
+The shape is a **register / roll call**: `ExpectedSources` is the class list (the sources that *should* report
+in), `ActualIngestion` is who actually showed up (each table's last-seen time), and the `leftouter` join keeps
+every expected source even when it has no data — so a source that never ingested comes back as
+`isnull(LastSeen)` rather than dropping silently out of the results. The `where` keeps only the ones missing
+entirely or quiet longer than the threshold; a healthy lab returns **zero rows**.
+
+> **Why the `leftouter` join is the whole trick.** An *inner* join only returns sources that *have* data — the
+> exact opposite of what you want. A source that stopped ingesting has no recent rows to join to, so an inner
+> join would drop it and the rule would never fire. The `leftouter` join keeps the expected source on the left
+> and lets the right side be null — and **null is the signal**.
+
+### A real misstep, kept in — a false alarm from too tight a threshold
+
+The first version set `SilenceThreshold = 24h`. It fired immediately: AuditLogs came back
+`SilentForHours = 27.1` — last seen ~27 hours earlier. But nothing was broken; the lab had just been quiet
+overnight (no admin changes = no audit events). That's a **false alarm from a threshold tuned tighter than the
+environment's normal quiet period**, not a broken pipeline.
+
+![Health query at 24h — AuditLogs flagged silent 27.1h (false alarm)](screenshots/102-health-kql-24h-auditlogs-silent.png)
+
+Widening to `48h` returned zero rows — healthy at rest. The threshold has to sit *above* the longest normal gap
+between events, or the rule keeps raising false alarms on perfectly normal quiet periods.
+
+![Health query at 48h — zero rows, healthy at rest](screenshots/103-health-kql-48h-clean.png)
+
+> **Threshold tuning is the whole game for an absence detector.** Too tight and it fires on normal quiet periods
+> (weekends, overnight, a lab nobody touched); too loose and a genuinely dead source stays unflagged for days.
+> 48h is right for this lab — long enough to clear an idle weekend, short enough to catch a real outage well
+> inside the two-week gap that went unnoticed in Section 15. In a busy production tenant you'd tune per source:
+> sign-in logs should never be quiet for an hour, audit logs can nap.
+
+### The rule
+
+A scheduled analytics rule wrapping that query:
+
+- **Name:** `Log source stopped ingesting - health monitor`
+- **Severity: Medium** — a blind spot in the SIEM is serious, but it's an availability / hygiene problem, not an
+  active intrusion
+- **MITRE ATT&CK: T1562 — Impair Defenses** (Defense Evasion), sub-technique **.008 Disable or Modify Cloud
+  Logs** — because the *malicious* version of "a log source went quiet" is an attacker turning off logging to
+  blind the defender
+- **Schedule:** every **1 hour**, looking back **14 days** (long enough to establish each source's last-seen even
+  after a gap)
+- **Alert threshold:** fire when the query returns **more than 0** results — any silent source at all
+- **Event grouping:** all results into **one** alert
+- **Suppression:** **24 hours** — once it's told you a source is down, don't re-alert hourly while you fix it
+
+![Rule — General: name, description, Medium severity, MITRE](screenshots/104-health-rule-general.png)
+![Rule — Set rule logic: schedule, threshold, grouping, suppression](screenshots/105-health-rule-logic.png)
+
+> **What I skipped, and why — Entity mapping and Custom details.** This rule has no account / host / IP entity to
+> map (its "subject" is a *table name*, not a directory object), so entity mapping is left unconfigured — unlike
+> the break-glass rule in Section 8, where the account *is* the entity. Custom details (surfacing
+> `SilentForHours` / `TableName` on the alert) would be a nice touch and is noted as a future polish, but isn't
+> load-bearing: the alert's job is "a source is down — go look", and the query results carry the which / how-long.
+
+Validation passed and the rule was saved — it now sits alongside the Section 8 break-glass rule as the second
+active analytics rule in the workspace (Medium / T1562 next to High / T1078).
+
+![Review + create — validation passed](screenshots/106-health-rule-review.png)
+![Analytics list — health monitor saved, two active rules](screenshots/107-health-rule-saved.png)
+
+### The result — a live true positive
+
+This rule didn't stay theoretical. On its own schedule it fired a real **Medium incident —
+*"Log source stopped ingesting - health monitor"*** (Case 34, Dec 25) — because over the holidays the lab went
+idle and AuditLogs crossed the 48h line (last event ~48.8h earlier). It did exactly its job: noticed a source
+had gone quiet and opened a case, with no one watching.
+
+> **True positive, but benign.** The alert is correct — AuditLogs genuinely crossed the silence threshold — but a
+> lab left idle over the holidays going quiet is expected, not an attack. Disposition: a *benign* true positive,
+> closed as expected activity. In production you'd suppress known-quiet windows (weekends, maintenance) so these
+> stop firing, without blinding the rule to a real outage.
+
+### Next step
+
+A nice polish would be **Custom details** surfacing `TableName` and `SilentForHours` directly on the alert (so
+an analyst sees *which* source and *how long* without opening the query), and extending `ExpectedSources` as
+more connectors are added. Both are enhancements, not gaps — the control works as built.
+
+---
+
+## 17. Auto-notify playbook — turning the break-glass alert into an action (SOAR)
+
+Section 8 built the break-glass **detection** and ended on the obvious next step: an alert nobody sees is only
+half a control. This section builds the **response** half — a **playbook** that fires automatically when the
+break-glass rule opens a case and posts an investigation note onto it, with no analyst in the loop. This is the
+**SOAR** layer (Security Orchestration, Automation and Response) sitting on top of the SIEM: the rule
+*detects*, the playbook *acts*.
+
+It took two sittings and two *separate* permission problems to get working end to end — both kept in, because
+the failures are where the real learning was.
+
+> **The single most confusing thing, cleared up first: two portals, two jobs.** This feature lives in *both*
+> Azure and Defender, and not knowing which is which is what made it feel impossible:
+> - **Defender portal** (security.microsoft.com) = the **SOC brain** — detection rules, automation rules, cases.
+>   *What do we watch for, and what happens when it fires.*
+> - **Azure portal** (portal.azure.com) = the **plumbing** — the Logic App resource itself, and permissions
+>   (IAM role assignments). *The machinery and the wiring.*
+>
+> Rule of thumb: **logic and alerts → Defender; resources and permissions → Azure.**
+
+### The chain (what the finished thing does)
+
+`svc-ea01 signs in → detection rule (Section 8) → case created → automation rule → playbook runs → comment posted on the case`
+
+Five links. The detection rule already existed (Section 8); this section built the other four.
+
+### The playbook — PB-Notify-BreakGlass
+
+A **playbook is an Azure Logic App** — a trigger plus one or more actions. Created via **Defender → Microsoft
+Sentinel → Configuration → Automation → Create → Playbook (with incident trigger)**, which drops a Consumption
+Logic App into `rg-sentinel-lab` (UK South) and opens the **Logic app designer**:
+
+- **Trigger:** *Microsoft Sentinel incident* (the legacy incident trigger) — "when a Sentinel incident fires,
+  run this"
+- **Action:** *Add comment to incident (V3)* — posts a comment onto the triggering incident, using the dynamic
+  **Incident ARM ID** token and a fixed HTML message
+
+![Playbook designer — trigger + Add comment action + the message](screenshots/108-playbook-designer-action-message.png)
+
+> **What "Incident ARM ID" actually is, and why it's a token not a value.** An ARM ID is the full unique
+> resource path of one object — here, `.../Microsoft.SecurityInsights/Incidents/<guid>`. The action needs to
+> know *which* incident to comment on, and that's different every time the rule fires. The **Incident ARM ID**
+> dynamic token is a placeholder: at runtime the trigger fills it with the real ID of whichever incident
+> actually fired. So the one playbook correctly comments on incident #33 one day and #35 the next — you wire the
+> token once, Sentinel substitutes the live value per run.
+
+> **Why a comment and not an email — an honest licensing wall.** The original plan was to email (and maybe
+> Teams) the admins. It couldn't be built: the tenant is licensed with only **Entra ID P2 + Intune** — there's
+> **no Exchange Online, so no mailbox on any account**, and the Office 365 Outlook connector failed with
+> `MailboxNotEnabledForRESTAPI`. Rather than buy a licence just for a demo, I pivoted the action to **"add
+> comment to incident"** — which proves the *exact same* automation chain (rule → automation rule → playbook →
+> action-on-the-case), with the notification landing *in* the case instead of an inbox. The mechanics are
+> identical; only the delivery channel differs. Swapping the comment action for an email / Teams action later is
+> a one-action change, not a rebuild.
+
+### The automation rule — AR-Notify-BreakGlass (the pipe)
+
+A playbook and a detection rule don't know about each other until an **automation rule** connects them: *when a
+case matching this condition is created, run this playbook.*
+
+> **A real snag, kept in — Standard vs Enhanced rule.** The automation-rule form opens on **Enhanced rules**
+> (the newer, case-based, tenant-level type), and under Enhanced my playbook simply **did not appear** in the
+> action picker. The reason: it uses the **legacy incident trigger**, which Enhanced / case rules don't surface.
+> Flipping the **Rule type** radio at the top to **Standard rule** made it selectable. If a playbook you *know*
+> exists won't show up, check the rule type before anything else.
+
+- **Rule type:** Standard
+- **Trigger:** When case (incident) is created
+- **Condition:** Analytic rule name **Contains** `Break-glass account used - svc-ea01 sign-in`
+- **Action:** Run Logic App playbook → `PB-Notify-BreakGlass`
+
+![Automation rule — Standard type, condition set, but no playbook selectable yet](screenshots/109-automation-rule-standard-no-playbook.png)
+
+### Permission problem #1 — Sentinel can't run the playbook (greyed out)
+
+Even as a Standard rule, `PB-Notify-BreakGlass` showed up **greyed out**: *"Microsoft Sentinel does not have
+explicit permissions to run it."* Sentinel runs playbooks through a **first-party service principal** — a built-in
+non-human identity that Microsoft ships for Sentinel to act as (not a user, not one you create) — named **Azure
+Security Insights**, and that principal needs an Azure RBAC role on the resource group holding the playbook.
+
+Fixed in **Azure → rg-sentinel-lab → Access control (IAM) → Add role assignment**: granted **Microsoft Sentinel
+Automation Contributor** to the **Azure Security Insights** app (object ID `31d7a4a7-…`), scoped to the resource
+group.
+
+![IAM — select the Azure Security Insights service principal](screenshots/110-iam-select-member.png)
+![IAM — review + assign: Automation Contributor on rg-sentinel-lab](screenshots/111-iam-review-assign.png)
+
+> **A trap worth naming — the wrong "Automation Contributor".** There are two similarly named roles:
+> **Automation Contributor** (that's *Azure Automation* — the wrong product) and **Microsoft Sentinel Automation
+> Contributor** (category: Security — the right one). Searching "sentinel auto" disambiguates. Granting the wrong
+> one looks successful and fixes nothing.
+
+With the role assigned, the playbook became selectable and the rule was created (Order 1).
+
+![Automation rule — PB-Notify-BreakGlass now selectable and wired](screenshots/112-automation-rule-playbook-selected.png)
+
+### First end-to-end run — detection and wiring work, but the comment fails (403)
+
+With everything wired, the break-glass case **#33** was created by the detection rule exactly as designed — the
+full detection half of the chain working untouched.
+
+![Case 33 — break-glass sign-in, svc-ea01 as the entity](screenshots/113-case33-overview.png)
+
+But its **Comments** tab was empty — the automation rule *had* fired the playbook (so that link worked), yet the
+comment never landed.
+
+![Case 33 — no comments yet (the automation fired, but the action failed)](screenshots/114-case33-comments-empty.png)
+
+The playbook's **Overview** confirmed it: *Runs last 24 hours: 0 successful, 1 failed.* The trigger and
+automation-rule links were fine; something *inside* the run broke.
+
+![Playbook overview — 1 failed run](screenshots/115-playbook-overview-run-failed.png)
+
+**Run history → the failed run** isolated it to the last step: the trigger succeeded (green), but **Add comment
+to incident (V3)** failed with **403 Forbidden** ("Unable to initialize operation"). The Incident ARM ID had
+resolved correctly and the message was right — so the *wiring* was sound; this was the **connection's own
+permission** failing.
+
+![Failed run — Add comment step 403 Forbidden](screenshots/116-run-failed-add-comment-forbidden.png)
+
+> **Two different permission layers — don't confuse them.** Problem #1 was *can Sentinel invoke the playbook at
+> all* (fixed with the IAM role on the service principal). Problem #2 is *can the playbook's own connection write
+> to Sentinel* — a **separate** credential the "Add comment" action authenticates with. The automation rule ran
+> the playbook fine (#1 solved); the action inside it was forbidden (#2). Same word — "permission" — two
+> completely different identities.
+
+### Permission problem #2 — the connection had no real token
+
+The confusing part: the connection *said* it was connected (to `azuresentinel-PB-Notify-BreakGlass`). The catch
+is that this connection was **created by the playbook's ARM template at deploy time and never actually signed
+in** — the "authorize after deployment" step had been skipped. So the green "Connected" label was misleading:
+the connection object existed, but there was **no real token behind it** → every call returned 403.
+
+The fix is a first genuine sign-in. In the action's **Change connection → Add new → OAuth → Sign in as John
+Smith** (an Owner on the resource group), which stamps a real, authorized token onto the connection:
+
+![Connection re-authorized — now signed in as John Smith](screenshots/117-playbook-connection-johnsmith-fixed.png)
+
+> **Why "re-authorizing as the same user" isn't a no-op.** It feels pointless to re-auth as John when John was
+> supposedly already the connection's identity — but he wasn't. A template-created connection carries no
+> interactive token; it's a shell. This was the *first* real sign-in, which is why it turned a 403 into a 200.
+> The lesson: a green "Connected" status only means the connection *object* exists, not that it holds a valid
+> credential — if a connector 403s right after a template deployment, re-authorize it before assuming anything
+> deeper is wrong.
+
+### Proof, done right — Resubmit, not Run
+
+The correct way to re-test a fixed playbook is **Resubmit** on the original failed run (Run history → the failed
+run → Resubmit) — it **replays the run with the real incident data**, so the Add comment action gets a genuine
+Incident ARM ID.
+
+> **Don't test it with the "Run" button.** A manual *Run* starts the playbook with **no incident attached**
+> (there's nothing to trigger it), so the Incident ARM ID is empty and the Add comment action fails with
+> **400 BadRequest** — a red herring that looks like a new bug but just means "no incident to comment on".
+> Resubmit replays a real past trigger; Run fires a contextless one. Use Resubmit.
+
+After the connection fix, the resubmitted run came back **green** — the Add comment step finally succeeded…
+
+![Resubmitted run — Add comment step green (success)](screenshots/118-run-resubmit-success.png)
+
+…and the comment(s) landed on **Case 33** (two, from two resubmits): *"⚠ Automated alert — break-glass account
+used…"*, authored by **Playbook-PB-Notify-BreakGlass**.
+
+![Case 33 — auto-comments posted by the playbook](screenshots/119-case33-comments-posted.png)
+
+### The real end-to-end test — a fresh sign-in, untouched
+
+Resubmit proves the playbook + connection; but the cleanest proof is a *brand-new* sign-in with nothing touched
+afterwards. Signing `svc-ea01` into office.com created a **new** break-glass case — **#35** — all on its own.
+
+> **The detection keys off the account, not the app.** The rule watches for `svc-ea01` in **SigninLogs** — *any*
+> sign-in by that account, from office.com, the Azure portal, anywhere. (Separately, Microsoft's mandatory
+> **admin-portal** MFA only applies to admin portals like portal.azure.com, which is why an office.com sign-in
+> goes straight through — a point first noted in Section 3. That's about *where MFA is enforced*, not *what the
+> detection sees*.)
+
+![Unified Cases list — fresh break-glass case #35, plus the health-monitor case #34](screenshots/120-cases-list-case35-fresh.png)
+
+About a minute later the playbook fired automatically and posted its comment on Case #35 — **no resubmit, no
+manual step, nobody watching.** The full chain, proven live.
+
+![Case 35 — comment auto-posted by the playbook, end to end](screenshots/121-case35-comment-auto-posted.png)
+
+> **This is the SOAR payoff.** Detection alone tells you *after the fact, if you happen to look*. Detection +
+> automated response means the moment the emergency account is used, the case is already annotated with what
+> happened and what to check — before any human opens it. Swap the comment action for email / Teams (once a
+> mailbox exists) and the same chain pages an on-call analyst. The orchestration is the point; the delivery
+> channel is a detail.
+
+### Next step
+
+With a mailbox (an Exchange Online licence, or a Teams incoming webhook), add an email / Teams action alongside
+the comment — a one-action change on the same proven chain. The two remaining roadmap items are now **FIDO2 for
+break-glass** and **automatic `IdentityInfo` / UEBA enrichment** (Section 15).
 
 ---
 
@@ -1329,18 +1655,51 @@ go two weeks unnoticed.
   off for two weeks while sign-in logs flowed and every view looked healthy; re-enabling recovered nothing.
   Monitor log-source *health* (a scheduled `max(TimeGenerated) by Type` check), not just the logs — "is it
   broken?" includes "has it been ingesting at all?".
+- **Detect *absence* by anchoring on expected sources — the `leftouter` join is the trick.** You can't query
+  rows that never arrived, so you list the sources you *expect* and `leftouter`-join actual ingestion; a dead
+  source has nothing to join to, comes back `null`, and **null is the signal**. An inner join returns only
+  sources that *have* data — the exact opposite of what a health rule needs.
+- **Threshold tuning is the whole game for an absence detector.** Too tight fires on normal quiet periods
+  (overnight, weekends); too loose lets a dead source sit unflagged. Set the silence threshold *above* the
+  longest normal gap between events — at 24h it flagged a harmless overnight quiet period, so 48h was the right
+  setting and ran clean. Tune per source in production (sign-in logs: minutes; audit logs: hours).
+- **SOAR lives in two portals — logic in Defender, plumbing in Azure.** Detection rules, automation rules and
+  cases are authored in the **Defender** portal; the playbook (Logic App) resource and its permissions (IAM) are
+  in **Azure**. The split is what makes the feature feel impossible until you name it.
+- **A playbook is a Logic App; an automation rule is the pipe that fires it.** The detection rule and the
+  playbook don't know about each other — the automation rule connects "a case like *this* was created" to "run
+  *that* playbook." Three separate objects, one chain.
+- **An incident-triggered playbook needs a *Standard* automation rule.** The newer **Enhanced** (case-based)
+  rules don't surface a legacy incident-trigger playbook — it just won't appear in the picker. Flip Rule type to
+  **Standard** before assuming the playbook is broken.
+- **Sentinel runs playbooks as a service principal — grant it a role.** A playbook greyed out with "Sentinel
+  does not have explicit permissions to run it" means the **Azure Security Insights** first-party principal needs
+  **Microsoft Sentinel Automation Contributor** on the playbook's resource group. Mind the near-identical decoy
+  role **Automation Contributor** (that's *Azure Automation* — wrong product).
+- **Two different "permissions" can both block a playbook.** One: *can Sentinel invoke the playbook* (the service
+  principal's RBAC role). Two: *can the playbook's own connection write back* (the connector's token). The rule
+  can fire the playbook fine while the action inside it is still forbidden — same word, two identities.
+- **A template-created connection has no real token — "Connected" can lie.** A connection provisioned by an ARM
+  template but never interactively signed in shows green yet 403s on every call. The fix is a first genuine
+  sign-in (re-authorize), even "as the same user" — the shell had no credential to begin with.
+- **Resubmit, not Run, to test an incident-triggered playbook.** A manual *Run* has no incident attached, so the
+  Incident ARM ID is empty and the action fails **400 BadRequest** — a red herring. **Resubmit** replays a real
+  past trigger *with* its incident; that's the only valid retest.
+- **No Exchange Online = no mailbox = no email connector.** An Entra P2 + Intune tenant has no mailbox, so the
+  Office 365 Outlook action fails with `MailboxNotEnabledForRESTAPI`. The automation chain is identical whatever
+  the final action, so proving it with an *add-comment* action is just as valid — the delivery channel is the
+  last, swappable link.
 
 ---
 
 ## Roadmap (next phases)
 
-- **Auto-notify on the break-glass alert** — a playbook (Logic App) to email/Teams the
-  admins when the Sentinel rule fires (the alert itself is built — see Section 8)
 - **FIDO2 security key** for break-glass (independent of the daily admin's phone)
 - **Automatic GUID→name enrichment** — replace the hardcoded `IdMap` (Section 15) with a `join` to
   **`IdentityInfo`** (UEBA / Entity behavior), so resolution is automatic and tenant-wide
-- **Log-source health alert** — a scheduled rule that fires when a data source stops ingesting, so a
-  broken forwarder (Section 15) can't go unnoticed again
+- **Email / Teams notification** — add an email or Teams action to the break-glass playbook (Section 17)
+  once a mailbox or webhook exists; a one-action change on the already-proven chain
 
-*(Done since the first draft of this roadmap: **PIM** + **RBAC** scoped Helpdesk Admin for Mark Reed —
-Section 14; **SSPR** — Section 12.)*
+*(Done since the first draft of this roadmap: **auto-notify playbook** — Section 17; **log-source health
+alert** — Section 16; **PIM** + **RBAC** scoped Helpdesk Admin for Mark Reed — Section 14; **SSPR** —
+Section 12.)*
