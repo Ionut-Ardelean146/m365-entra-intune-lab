@@ -58,6 +58,13 @@ admin's just-in-time elevation and its downstream effects from raw identity logs
 - **SOAR — automated response** — a Sentinel **playbook** (Logic App) that auto-comments on the break-glass
   case via an **automation rule**, taken end-to-end through two separate permission layers and a 403, and
   proven on a live fresh sign-in
+- **Phishing-resistant break-glass access (FIDO2 / passkey)** — a WebAuthn passkey registered for the
+  emergency account and a passwordless, origin-bound sign-in proven end to end, with an honest account of
+  what a *software* authenticator demonstrates (the mechanism) versus what only real hardware delivers
+  (independence)
+- **Automatic identity enrichment (UEBA / `IdentityInfo`)** — replacing a hand-typed GUID→name map with a
+  live `arg_max` join to the `IdentityInfo` table, so cross-table investigations resolve every object ID to a
+  current name (plus department, role, risk) automatically and tenant-wide
 
 ---
 
@@ -143,7 +150,9 @@ Admin power is assigned directly to accounts, never via a dynamic group.
 > licences** and **0 group memberships**.
 >
 > *Lab compromise:* its MFA method currently lives on the same phone as the daily admin.
-> **Roadmap:** give break-glass a dedicated **FIDO2 security key** for true independence.
+> **Built in Section 18:** a FIDO2 passkey is registered for break-glass and a passwordless
+> sign-in proven — though the lab's *software* key demonstrates the mechanism, not the hardware
+> independence (which needs a real offline key before the phone method can be removed).
 
 > Name obscurity is a minor hardening measure, not the real control. The real controls
 > are CA exclusion, a strong securely-stored credential, and **alerting on any use**
@@ -1212,7 +1221,7 @@ carry. The limitation is visible, not hidden.
 ### Next step
 
 Two follow-ups: replace the hardcoded `IdMap` with a real **`join` to `IdentityInfo`** (needs UEBA /
-Entity behavior enabled) so GUID→name resolution is automatic and tenant-wide; and add a **scheduled
+Entity behavior enabled) so GUID→name resolution is automatic and tenant-wide — **built in Section 19**; and add a **scheduled
 health rule** that alerts when a log source stops ingesting — **built in Section 16** — so the gap this
 section opened with can't go two weeks unnoticed again.
 
@@ -1528,8 +1537,294 @@ manual step, nobody watching.** The full chain, proven live.
 ### Next step
 
 With a mailbox (an Exchange Online licence, or a Teams incoming webhook), add an email / Teams action alongside
-the comment — a one-action change on the same proven chain. The two remaining roadmap items are now **FIDO2 for
-break-glass** and **automatic `IdentityInfo` / UEBA enrichment** (Section 15).
+the comment — a one-action change on the same proven chain. The two remaining roadmap items are **FIDO2 for
+break-glass** (built in Section 18) and **automatic `IdentityInfo` / UEBA enrichment** (Section 15).
+
+---
+
+## 18. FIDO2 phishing-resistant key for break-glass
+
+Section 3 built the break-glass account to standard but flagged one open compromise: Microsoft's
+mandatory admin MFA means `svc-ea01` carries a registered strong method — and in the lab that method
+lived **on the same phone as the daily admin** (John Smith). One lost or compromised phone would take
+out both the daily admin *and* the emergency account, defeating the whole point of a break-glass. The
+Section 3 roadmap named the fix: a dedicated **FIDO2** key, independent of the daily admin's device.
+This section builds and proves the mechanism — and is deliberate about what it does *not* achieve
+without real hardware.
+
+### Why FIDO2 for this account specifically
+
+Two properties, both of which matter most on the single most powerful account in the tenant:
+
+- **Phishing-resistance.** WebAuthn binds the credential to the real relying-party origin
+  (`login.microsoft.com`) in the cryptography itself. A lookalike phishing page on another origin
+  can't make the key respond — the browser compares origins and refuses, with no human judgment
+  involved. A TOTP code or an Authenticator push has no such binding and *can* be relayed by an
+  attacker-in-the-middle.
+- **Independence.** A separate authenticator that isn't the daily admin's phone — so one compromised
+  device can't take out both accounts.
+
+> **MITRE ATT&CK.** This hardens the break-glass account against **T1078 — Valid Accounts** (the same
+> technique the Section 8 detection watches for). It also defeats **phishing-based credential relay** — the
+> AiTM-proxy flavour of **T1557 — Adversary-in-the-Middle** (a *technique*, under the Credential Access /
+> Collection tactics; formerly "Man-in-the-Middle") — because the origin binding stops a lookalike page
+> replaying a login that TOTP or push would hand over. It does **not** cover the network-positioning forms
+> of T1557 (ARP/LLMNR/DHCP poisoning, Evil Twin Wi-Fi); the phishing relay is the part FIDO2 answers.
+
+### The lab substitution — a software authenticator, stated honestly
+
+Buying a hardware key for a throwaway trial tenant isn't worth it, so the mechanism is demonstrated
+with a **software FIDO2 authenticator** — the WebAuthn **virtual authenticator** built into Chromium
+DevTools (used here in Brave). It performs the full, real WebAuthn ceremony — it generates a genuine
+keypair and signs the real challenge; the *only* thing it lacks versus a hardware key is a secure
+element holding the private key.
+
+> **What's genuine and what's simulated.** The registration and sign-in *mechanics* are identical to a
+> hardware key. What's simulated is the **hardware isolation** — the private key lives in browser
+> memory, not an offline device. So this section proves the *passkey mechanism* end to end; it does
+> **not** deliver the *independence* the roadmap asked for. That gap is made explicit at the end.
+
+### Enable Passkey (FIDO2) in the Authentication methods policy
+
+Passkeys are turned on per-method in **Entra → Protection → Authentication methods → Policies → Passkey
+(FIDO2)**. The trial tenant had the method **already enabled for All users**, with the **Default passkey
+profile** shipping permissive out of the box: **Enforce attestation = No**, **Key restrictions = No**,
+passkey types **Device-bound + Synced**.
+
+![Passkey (FIDO2) Default profile — permissive: attestation off, no key restrictions](screenshots/122-passkey-fido2-profile-permissive.png)
+
+Enabling the method grants nobody anything — it only makes passkey registration *available*; a user has
+a passkey only once they register one. So "All users" is not a weakening, and scoping to the single
+break-glass account isn't even possible here (the policy targets groups or all users, and `svc-ea01` is
+in zero groups by design).
+
+> **Attestation is the authenticator proving *what it is*.** During registration a real key signs a
+> statement carrying its **AAGUID** (make/model), chained to a trusted root in the FIDO Metadata
+> Service. With **Enforce attestation = On**, Entra rejects any authenticator it can't verify — which
+> includes a software one, since it carries no trusted attestation. The lab therefore needs attestation
+> **off**. The production posture is the opposite: attestation **on** plus an **AAGUID allowlist** (key
+> restrictions), so only approved company-issued hardware models can register and users can't enrol
+> random consumer passkeys.
+
+> **Honest finding.** The tenant shipped this profile **permissive by default** (any authenticator,
+> software included). Convenient for the lab, but exactly the setting you'd *harden* in production.
+
+### The virtual authenticator, and the two settings that broke it
+
+The virtual authenticator is configured in **DevTools → WebAuthn → Enable virtual authenticator
+environment**, then an authenticator with **Protocol ctap2**, **Supports resident keys** and **Supports
+user verification** both on (passkeys are discoverable credentials, and Entra requires user verification
+for passwordless).
+
+![Brave DevTools — virtual authenticator (ctap2, usb, resident keys, user verification)](screenshots/123-brave-devtools-virtual-authenticator.png)
+
+Getting it accepted took two corrections, both kept in:
+
+> **Misstep 1 — device emulation silently breaks WebAuthn.** DevTools' **Device Mode** (the phone-icon
+> toolbar — also called device or mobile emulation; one feature, two names) spoofs a mobile browser:
+> User-Agent, screen, touch. Entra's passkey registration pre-checks those reported signals to decide
+> whether to offer passkeys, and under the faked mobile profile it refused with *"This browser or device
+> does not support passkeys"* — even though the real browser supports them. Turning Device Mode **off**
+> let the real desktop identity through and the pre-check passed. It's a *separate* feature from the
+> **virtual authenticator** (DevTools → WebAuthn), which stays **on** throughout — device emulation was
+> only ever *blocking* the flow; the virtual key is what *answers* it once it runs. Conflating the two is
+> easy.
+
+![Registration refused — "This browser or device does not support passkeys" (caused by device emulation)](screenshots/124-passkey-not-registered-misstep.png)
+
+> **Misstep 2 — the authenticator transport must match the ceremony.** Entra's passkey registration
+> drives a **cross-platform** ("insert your security key and touch it") WebAuthn ceremony. A virtual
+> authenticator set to **internal** (platform) transport isn't eligible for that request, so DevTools
+> never auto-fills it and the browser just waits for real hardware. Setting the virtual transport to
+> **usb** (cross-platform) matched the ceremony and the key answered instantly. The general lesson: the
+> emulated transport has to match what the relying party asks for, or the virtual key is silently not
+> offered.
+
+> **Lab-handling note.** The virtual authenticator and any credential it holds live **only in DevTools
+> memory** — close DevTools and both are gone. So registration and the sign-in test have to run
+> back-to-back in one DevTools session.
+
+### Register the passkey as `svc-ea01`
+
+Signed into **My Security info** (`mysignins.microsoft.com`) as `svc-ea01` in a clean Private window (to
+avoid an SSO collision with the daily admin's session), then **Add sign-in method → Passkey**. The
+virtual authenticator completed the ceremony with no physical touch.
+
+> **The current dependency gates its own replacement.** Registering the new method required satisfying
+> MFA first — using the **existing phone method** that this whole exercise is meant to retire. That's
+> expected, and it's a neat illustration of the chicken-and-egg: you can't register the independent
+> factor without the dependent one you're trying to remove. The phone method stays for now (see the
+> limitation at the end).
+
+The credential landed, proven in two places at once: **Security info** lists it as **Passkey (Device
+bound)**, and the DevTools **Credentials** table shows the matching credential bound to **RP ID
+`login.microsoft.com`**, resident, signature count 1.
+
+![Passkey registered — Security info "Passkey (Device bound)" plus the DevTools credential on login.microsoft.com](screenshots/125-passkey-credential-registered.png)
+
+> **The RP ID *is* the phishing-resistance, made concrete.** That `login.microsoft.com` binding on the
+> credential is why a lookalike origin can never use it — the key will only answer the exact origin it
+> was registered to.
+
+> **A bonus the lab landed by accident — the right *type*.** Entra classified the credential as
+> **Device-bound**, not Synced. Device-bound is the *production-ideal* type for a break-glass account
+> (the key can't sync off to a consumer cloud) — so even though the hardware is simulated, the passkey
+> *type* is the correct one for this use case.
+
+### Prove a passwordless sign-in
+
+Signed `svc-ea01` out, then back in via **Sign-in options → Face, fingerprint, PIN or security key** —
+**no password entered**. The virtual authenticator answered the WebAuthn `get()` and the sign-in
+completed.
+
+![Passwordless sign-in — the "Face, fingerprint, PIN or security key" challenge, no password](screenshots/126-passwordless-signin-prompt.png)
+
+The proof is the **signature counter**: the credential's count went from 1 at registration to **2**
+after this sign-in. Each use of a FIDO2 key bumps a monotonic counter — a clone-detection mechanism (a
+relying party that ever sees the counter run backwards knows the key was duplicated). The increment is
+direct, authenticator-side cryptographic evidence that *this* key performed *this* sign-in — and the
+account landed in a successful session with no password ever typed.
+
+![Signed in with no password — a successful sign-in in Recent activity, and the credential's signature count now 2](screenshots/127-passwordless-signin-success.png)
+
+> **The authenticator-side proof beat the tenant-side one.** The Entra sign-in log's Authentication
+> details would normally corroborate the method, but it didn't cooperate: the rows available read
+> *"MFA requirement satisfied by claim in the token"* — i.e. SSO **token reuse**, where the fresh passkey
+> auth stamps the MFA claim into a token that later sign-ins just ride — and the one genuinely fresh
+> assertion hadn't **enriched** yet (the same ingestion lag seen throughout this lab). The lesson: the
+> **signature counter** is more direct proof of a passkey assertion than a lagging, SSO-muddied
+> sign-in-log field — read the authenticator, not just the tenant log.
+
+> **A free re-test of Sections 8 and 17.** Every `svc-ea01` sign-in here — the registration login and
+> the passwordless test — is itself a break-glass sign-in, so each one trips the Section 8 detection rule
+> and the Section 17 auto-notify playbook. The alerting fired exactly as built, with no extra work.
+
+### The honest limitation — what this does *not* achieve
+
+This is the part that matters most for a break-glass control:
+
+> **Independence was demonstrated, not delivered.** The whole goal was to free break-glass from the
+> daily admin's phone. But the virtual passkey is **ephemeral** — it dies when DevTools closes — so the
+> **phone/TOTP method cannot be removed**: delete it, close DevTools, and the account would have *no
+> working method left* and be locked out. True independence requires a **real, offline hardware key**,
+> registered the same way, *after which* the phone dependency can finally be removed. The lab proves the
+> mechanism works; it does not harden the account.
+
+> **The registered passkey becomes a dead credential.** Because the private key only ever existed in
+> DevTools memory, once DevTools closes the "Passkey (Device bound)" entry on `svc-ea01` is permanently
+> unusable. Leaving a dead FIDO2 method on the most powerful account is a hygiene risk (someone might
+> later trust it and remove the phone method → lockout), so it is removed from Security info once the
+> evidence is captured — or kept only with a loud note that it's a non-functional lab artifact.
+
+![Removing the dead virtual passkey from svc-ea01's sign-in methods — back to password + Authenticator](screenshots/128-passkey-deleted-cleanup.png)
+
+**The production path, stated plainly:** register a dedicated physical FIDO2 key (e.g. a named hardware
+model) to `svc-ea01`, kept offline and separate from the daily admin's devices; **then** remove the
+phone method so the account depends only on the hardware key; and tighten the Authentication methods
+profile to **Enforce attestation = On** with an **AAGUID allowlist** so only that approved model can
+register.
+
+### Next step
+
+The last remaining roadmap item: replacing the Section 15 hardcoded `IdMap` with a live **`join` to
+`IdentityInfo`** (UEBA / Entity behavior), so GUID→name resolution is automatic and tenant-wide. UEBA is
+enabled and `IdentityInfo` is populating — built in Section 19.
+
+---
+
+## 19. Automatic identity enrichment — replacing the hardcoded IdMap with `IdentityInfo` (UEBA)
+
+Section 15 reconstructed "who did what to whom" across **AuditLogs** and **SigninLogs**, but it cheated the
+last mile: it resolved object IDs (GUIDs) to names with a **hardcoded `datatable` (`IdMap`)** — three names
+typed by hand. That works for a known trio in one incident; it doesn't scale. This section replaces it with a
+**live `join` to the `IdentityInfo` table**, populated by **UEBA (User and Entity Behavior Analytics)**, so
+GUID→name resolution is automatic, current, and tenant-wide.
+
+### Why the hardcoded map had to go
+
+Entra keys everything by **immutable object ID** — names and UPNs change, GUIDs don't, so an audit trail
+survives a rename. But a GUID is meaningless to a human, and a hand-typed map breaks the moment:
+
+- a new user appears whose GUID you never typed → they show as a raw GUID,
+- someone's name changes → the map is stale,
+- you reuse the query for another incident → you rewrite the map.
+
+`IdentityInfo` fixes all three: it's a self-maintaining directory mirror Sentinel keeps in the workspace.
+
+### Enabling UEBA
+
+`IdentityInfo` only exists once UEBA is turned on. In the Defender portal: **Setup & configuration →
+Settings → Microsoft Sentinel → UEBA** → select the workspace, **Turn on UEBA**, and enable the **Microsoft
+Entra ID directory sync** (the part that actually builds `IdentityInfo`). Active Directory sync stays off —
+this tenant is cloud-only, no on-prem AD.
+
+![UEBA enabled — Microsoft Entra ID directory sync on, Active Directory off](screenshots/129-ueba-enabled-entra-sync.png)
+
+> **Concept — directory sync vs data sources.** UEBA has two halves. The **directory sync** (step 1) pulls the
+> identity roster into `IdentityInfo` — that's the only part the GUID→name join needs. The **data-source
+> connectors** (step 2) feed the behavioural-anomaly engine. They're independent; this section uses only the
+> directory sync.
+
+> **Honest note — population lags and isn't a complete roster on day one.** `IdentityInfo` populated over
+> several hours, and the first pass favoured identities with activity: five of the seven lab users appeared
+> first, while the two with essentially no sign-ins (Sarah Bennett, Tom Harris) hadn't synced yet. It's not an
+> instant, complete directory dump — size your expectations, and your look-back, to the sync delay.
+
+### What `IdentityInfo` actually holds
+
+Queried in **Advanced hunting** (in the Defender portal you read this table there, not on the Logs page), it's
+far more than a name map — each identity carries object ID, UPN, department, manager, group membership,
+assigned roles, even a risk score:
+
+![IdentityInfo — an attribute-rich identity record (David Clarke: Finance, SG-Finance, risk-scored, sourced from UEBA)](screenshots/130-identityinfo-populated-attributes.png)
+
+> **This is the real payoff — logs become reasoning-capable, not just readable.** Because `IdentityInfo`
+> carries `Department`, `AssignedRoles`, `RiskScore`, you can write detections that reason about *who someone
+> is* — "a **Finance** user with a risky sign-in", "a **Global Administrator** signing in from a new country" —
+> which a hand-typed name list can't express at all.
+
+### The lookup — dedup with `arg_max`
+
+One wrinkle: `IdentityInfo` keeps **multiple snapshots per identity** over time, so a raw join fans out
+duplicate rows. `summarize arg_max(TimeGenerated, …) by AccountObjectId` keeps only the **latest snapshot per
+object ID**, collapsing the table to one clean row per user:
+
+![arg_max lookup — one current row per identity (GUID → name, UPN, department)](screenshots/131-identityinfo-argmax-lookup.png)
+
+That five-row result is the live replacement for the Section 15 `IdMap`.
+
+### The rewrite — swap the map for the join
+
+The Section 15 query changes in exactly two places:
+
+- `let IdMap = datatable(MapId, MapName)[ …hand-typed GUIDs… ]` becomes
+  `let IdLookup = IdentityInfo | summarize arg_max(TimeGenerated, AccountDisplayName) by AccountObjectId;`
+- the join key flips from `MapId` to `AccountObjectId`.
+
+Run against the `AuditLogs` + `SigninLogs` union, it reproduces the Section 15 timeline with **zero hardcoded
+IDs** — Mark Reed's PIM activity and the password resets resolve to names automatically via the live join, and
+David Clarke's blocked sign-ins carry Entra's own per-row reason:
+
+![Enriched cross-table timeline — names resolved by the IdentityInfo join, reasons from ResultDescription](screenshots/132-enriched-timeline-identityinfo-join.png)
+
+> **A real misstep, kept in — don't invent the reason; read the log's own.** The first version labelled every
+> non-zero `ResultType` as "Blocked by CA", which is wrong: only **53003** is a Conditional Access block.
+> `50053` is smart lockout, `50057` an account disable, `50074` an MFA prompt, `50140` a "Keep me signed in"
+> interrupt. Entra already carries the true per-row reason in **`ResultDescription`** — surfacing that instead
+> of a hand-written label both fixes the accuracy and restores the Section 11 lesson that the error code tells
+> you *which* defense fired.
+
+> **What the reconstructed story shows — and a caution.** David Clarke's blocks read across days as a cluster
+> of different codes: `50140` interrupts, then `50053` lockout (the retries themselves tripped it), `50057`
+> disable (Defender's Section 11 attack-disruption), `53003` CA blocks. That volume is **client
+> re-authentication retries during the Section 11 cascade**, not dozens of manual logins — the variety of codes
+> is the giveaway. And a join doesn't mean dump everything: the unscoped 30-day version returned a 243-row
+> firehose, so you still scope to the operations and window that matter.
+
+> **Honest limit of the enrichment.** It resolves real users and honestly shows nothing for non-users — a
+> null/system target (`00000000-…`) or an event with no target (the Section 15 admin `ResetPassword`, which
+> carries an empty target) correctly stays unresolved rather than being faked. The join makes identities
+> legible; it doesn't manufacture data the log never carried.
 
 ---
 
@@ -1689,17 +1984,68 @@ break-glass** and **automatic `IdentityInfo` / UEBA enrichment** (Section 15).
   Office 365 Outlook action fails with `MailboxNotEnabledForRESTAPI`. The automation chain is identical whatever
   the final action, so proving it with an *add-comment* action is just as valid — the delivery channel is the
   last, swappable link.
+- **FIDO2 is phishing-resistant because the credential is bound to the origin.** WebAuthn ties the key to
+  `login.microsoft.com` in the cryptography, so a lookalike page can't relay it — unlike TOTP or push,
+  which an attacker-in-the-middle can. It's the right second factor for the highest-value account —
+  defeating the **phishing-relay** flavour of T1557 (Adversary-in-the-Middle), though not its
+  network-positioning sub-techniques like ARP poisoning or Evil Twin.
+- **A software authenticator proves the passkey mechanism, not the hardware independence.** A DevTools
+  virtual authenticator runs the full real WebAuthn ceremony, but the private key lives in browser
+  memory — so it demonstrates registration and passwordless sign-in, while real independence needs an
+  offline hardware key.
+- **Entra's passkey registration drives a cross-platform ceremony — match the transport.** A virtual
+  authenticator set to *internal* isn't offered; it must be *usb* (cross-platform) to answer the "insert
+  your security key" request. And DevTools **Device Mode** (device/mobile emulation) silently breaks the
+  passkey pre-check ("browser does not support passkeys") by faking a mobile browser — turn it off; it's
+  separate from the virtual authenticator, which stays on.
+- **The signature counter is the cleanest proof a passkey was used.** It increments on every assertion
+  (clone detection), so authenticator-side it's more direct evidence than a lagging, SSO-muddied
+  sign-in-log field — "MFA satisfied by claim in the token" means token reuse, not a fresh assertion.
+- **A virtual-key break-glass passkey can't replace the phone method.** The ephemeral key dies with the
+  DevTools session, so removing the existing TOTP method would lock the account out. Independence needs
+  real hardware registered first; until then the phone dependency stays, and the dead virtual credential
+  is removed as a hygiene step.
+- **Logs identify people by immutable GUID; a live join makes them legible.** Entra keys everything by object
+  ID (names change, GUIDs don't). A `join` to the UEBA-populated `IdentityInfo` table resolves GUID→current
+  name automatically — no hand-typed map, works for any user and any incident — and it carries
+  department/role/risk, so detections can reason about *who* someone is, not just name them.
+- **`IdentityInfo` keeps multiple snapshots per identity — dedup with `arg_max`.** A raw join fans out
+  duplicate rows; `summarize arg_max(TimeGenerated, …) by AccountObjectId` keeps the latest snapshot, one
+  clean row per identity.
+- **UEBA's first population lags and isn't a complete roster.** It filled over hours and favoured identities
+  with activity (5 of 7 lab users first; the two inactive accounts hadn't synced). Not an instant full
+  directory dump — size the look-back to the sync delay.
+- **Surface the log's own `ResultDescription`; don't invent the reason.** Blanket-labelling every non-zero
+  `ResultType` as "Blocked by CA" is wrong — only 53003 is CA; 50053 is lockout, 50057 disable, 50074 MFA,
+  50140 a "Keep me signed in" interrupt. Entra's `ResultDescription` carries the true per-row reason (and
+  restores the Section 11 point that the error code tells you *which* defense fired).
+- **Enrichment resolves real users and honestly shows nothing for non-users.** A null/system target
+  (`00000000-…`) or an event with no target (the admin password-reset) correctly stays unresolved rather than
+  being faked — the join makes data legible, it doesn't manufacture it.
+- **A join doesn't mean dump everything.** The unscoped 30-day version returned a 243-row firehose dominated
+  by client retry noise; enrichment makes logs readable, but you still scope to the operations and window that
+  matter.
 
 ---
 
-## Roadmap (next phases)
+## Closing
 
-- **FIDO2 security key** for break-glass (independent of the daily admin's phone)
-- **Automatic GUID→name enrichment** — replace the hardcoded `IdMap` (Section 15) with a `join` to
-  **`IdentityInfo`** (UEBA / Entity behavior), so resolution is automatic and tenant-wide
-- **Email / Teams notification** — add an email or Teams action to the break-glass playbook (Section 17)
-  once a mailbox or webhook exists; a one-action change on the already-proven chain
+Nineteen sections on, the lab has gone from an empty trial tenant to a cloud identity-and-security stack that
+defends itself end to end: identity and dynamic groups, a layered Conditional Access baseline, Intune
+enrolment and compliance gating, a full risk-based incident with its remediation, SSPR, PIM-scoped
+least-privilege admin, a SIEM pipeline with scheduled detections and a log-source health monitor, an
+automated (SOAR) response playbook, a phishing-resistant FIDO2 key for break-glass, and automatic identity
+enrichment off UEBA. The missteps are left in on purpose — the enrolment MFA block, the admin self-lockouts,
+the "Blocked by CA" mislabel, the dead virtual passkey — because the recovery is where most of the learning
+actually happened.
 
-*(Done since the first draft of this roadmap: **auto-notify playbook** — Section 17; **log-source health
-alert** — Section 16; **PIM** + **RBAC** scoped Helpdesk Admin for Mark Reed — Section 14; **SSPR** —
-Section 12.)*
+One capability is scoped but deliberately not built: wiring the break-glass playbook to actually **send** an
+email or Teams message. This tenant has no Exchange mailbox (Entra P2 + Intune, no Office 365), so the Outlook
+action can't bind, and a Teams incoming webhook is the alternative. The automation chain itself is already
+proven end to end in Section 17 — the playbook triggers, authenticates, and writes back to the incident — so
+the delivery channel is the last, swappable link rather than a missing mechanism. With the Azure trial winding
+down, standing up a mailbox or webhook before it lapses is unlikely; if it doesn't happen here it's a short
+piece of follow-up study rather than anything this lab left unresolved.
+
+That's the stopping point — a working, defensible tenant with its detection, response, and recovery paths all
+demonstrated, and the one unbuilt piece flagged honestly as a delivery detail, not a gap in the design.
